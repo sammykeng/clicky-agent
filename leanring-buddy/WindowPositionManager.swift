@@ -18,9 +18,23 @@ enum PermissionRequestPresentationDestination: Equatable {
 
 @MainActor
 class WindowPositionManager {
-    private static var hasAttemptedAccessibilitySystemPromptDuringCurrentLaunch = false
-    private static var hasAttemptedScreenRecordingSystemPromptDuringCurrentLaunch = false
+    // "Prompt attempted" flags persist across launches (UserDefaults, not
+    // static vars): after a crash or relaunch the app must NOT show the same
+    // permission dialog again — the system prompt is one-time per install;
+    // later attempts only open System Settings.
+    private static let hasAttemptedAccessibilitySystemPromptUserDefaultsKey = "com.learningbuddy.hasAttemptedAccessibilitySystemPrompt"
+    private static let hasAttemptedScreenRecordingSystemPromptUserDefaultsKey = "com.learningbuddy.hasAttemptedScreenRecordingSystemPrompt"
     private static let hasPreviouslyConfirmedScreenRecordingPermissionUserDefaultsKey = "com.learningbuddy.hasPreviouslyConfirmedScreenRecordingPermission"
+
+    private static var hasAttemptedAccessibilitySystemPrompt: Bool {
+        get { UserDefaults.standard.bool(forKey: hasAttemptedAccessibilitySystemPromptUserDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: hasAttemptedAccessibilitySystemPromptUserDefaultsKey) }
+    }
+
+    private static var hasAttemptedScreenRecordingSystemPrompt: Bool {
+        get { UserDefaults.standard.bool(forKey: hasAttemptedScreenRecordingSystemPromptUserDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: hasAttemptedScreenRecordingSystemPromptUserDefaultsKey) }
+    }
 
     /// Returns true when the Mac currently has more than one connected display.
     /// Uses AppKit's screen list, which is available without ScreenCaptureKit's
@@ -43,14 +57,14 @@ class WindowPositionManager {
     static func requestAccessibilityPermission() -> PermissionRequestPresentationDestination {
         let presentationDestination = permissionRequestPresentationDestination(
             hasPermissionNow: hasAccessibilityPermission(),
-            hasAttemptedSystemPrompt: hasAttemptedAccessibilitySystemPromptDuringCurrentLaunch
+            hasAttemptedSystemPrompt: hasAttemptedAccessibilitySystemPrompt
         )
 
         switch presentationDestination {
         case .alreadyGranted:
             return .alreadyGranted
         case .systemPrompt:
-            hasAttemptedAccessibilitySystemPromptDuringCurrentLaunch = true
+            hasAttemptedAccessibilitySystemPrompt = true
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
         case .systemSettings:
@@ -113,14 +127,14 @@ class WindowPositionManager {
     static func requestScreenRecordingPermission() -> PermissionRequestPresentationDestination {
         let presentationDestination = permissionRequestPresentationDestination(
             hasPermissionNow: hasScreenRecordingPermission(),
-            hasAttemptedSystemPrompt: hasAttemptedScreenRecordingSystemPromptDuringCurrentLaunch
+            hasAttemptedSystemPrompt: hasAttemptedScreenRecordingSystemPrompt
         )
 
         switch presentationDestination {
         case .alreadyGranted:
             return .alreadyGranted
         case .systemPrompt:
-            hasAttemptedScreenRecordingSystemPromptDuringCurrentLaunch = true
+            hasAttemptedScreenRecordingSystemPrompt = true
             _ = CGRequestScreenCaptureAccess()
         case .systemSettings:
             openScreenRecordingSettings()

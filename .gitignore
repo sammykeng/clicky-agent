@@ -6,3 +6,9 @@ build/
 releases/
 .claude/
 coding-plans/
+
+# local runtime artifacts
+logs/
+worker/.wrangler/
+__pycache__/
+*.pyc

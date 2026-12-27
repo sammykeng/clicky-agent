@@ -2,8 +2,25 @@
 //  ClaudeAPI.swift
 //  Claude API Implementation with streaming support
 //
+//  LLM client for the companion voice path. Talks two wire formats:
+//  - .anthropic: Anthropic Messages API (also the bundled worker proxy shape)
+//  - .openAICompatible: OpenAI /chat/completions (OpenAI, OpenRouter, Groq,
+//    LM Studio, Ollama's OpenAI endpoint, vLLM, ...)
+//
+//  The API key is injected by the caller (the user's key from Settings) and
+//  only ever leaves this process inside the auth header of the configured
+//  endpoint. There is no baked-in key.
+//
 
 import Foundation
+
+/// Wire format the endpoint expects.
+enum APIStyle {
+    /// Anthropic Messages API: POST /v1/messages, `x-api-key` + `anthropic-version`.
+    case anthropic
+    /// OpenAI chat completions: POST {base}/chat/completions, `Authorization: Bearer`.
+    case openAICompatible
+}
 
 /// Claude API helper with streaming for progressive text display.
 class ClaudeAPI {
@@ -12,11 +29,28 @@ class ClaudeAPI {
 
     private let apiURL: URL
     var model: String
+    private let apiStyle: APIStyle
+    private let apiKey: String
     private let session: URLSession
 
-    init(proxyURL: String, model: String = "claude-sonnet-4-6") {
+    /// - Parameters:
+    ///   - proxyURL: full POST endpoint. For `.anthropic` style that's the
+    ///     /v1/messages-shaped URL (or the worker's /chat route); for
+    ///     `.openAICompatible` that's {baseURL}/chat/completions.
+    ///   - model: model id sent in the request body.
+    ///   - apiStyle: wire format of the endpoint.
+    ///   - apiKey: user-supplied credential. Empty for keyless endpoints
+    ///     (bundled proxy, local servers). No auth header is sent when empty.
+    init(
+        proxyURL: String,
+        model: String = "claude-sonnet-4-6",
+        apiStyle: APIStyle = .anthropic,
+        apiKey: String = ""
+    ) {
         self.apiURL = URL(string: proxyURL)!
         self.model = model
+        self.apiStyle = apiStyle
+        self.apiKey = apiKey
 
         // Use .default instead of .ephemeral so TLS session tickets are cached.
         // Ephemeral sessions do a full TLS handshake on every request, which causes
@@ -41,6 +75,19 @@ class ClaudeAPI {
         request.httpMethod = "POST"
         request.timeoutInterval = 120
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        // Auth: the user's key only travels to the endpoint they configured.
+        switch apiStyle {
+        case .anthropic:
+            if !apiKey.isEmpty {
+                request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+                request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            }
+        case .openAICompatible:
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+        }
         return request
     }
 
@@ -61,7 +108,7 @@ class ClaudeAPI {
         return "image/jpeg"
     }
 
-    /// Sends a no-op HEAD request to the API host to establish and cache a TLS session.
+    /// Send a no-op HEAD request to the API host to establish and cache a TLS session.
     /// Failures are silently ignored — this is purely an optimization.
     private func warmUpTLSConnectionIfNeeded() {
         Self.tlsWarmupLock.lock()
@@ -95,29 +142,24 @@ class ClaudeAPI {
         }.resume()
     }
 
-    /// Send a vision request to Claude with streaming.
-    /// Calls `onTextChunk` on the main actor each time new text arrives so the UI updates progressively.
-    /// Returns the full accumulated text and total duration when the stream completes.
-    func analyzeImageStreaming(
-        images: [(data: Data, label: String)],
+    // MARK: - Request body builders
+
+    /// Anthropic Messages body. `images` become base64 content blocks inside the
+    /// final user message.
+    private func buildAnthropicBody(
         systemPrompt: String,
-        conversationHistory: [(userPlaceholder: String, assistantResponse: String)] = [],
+        conversationHistory: [(userPlaceholder: String, assistantResponse: String)],
+        images: [(data: Data, label: String)],
         userPrompt: String,
-        onTextChunk: @MainActor @Sendable (String) -> Void
-    ) async throws -> (text: String, duration: TimeInterval) {
-        let startTime = Date()
-
-        var request = makeAPIRequest()
-
-        // Build messages array
+        maxTokens: Int,
+        stream: Bool
+    ) -> [String: Any] {
         var messages: [[String: Any]] = []
-
         for (userPlaceholder, assistantResponse) in conversationHistory {
             messages.append(["role": "user", "content": userPlaceholder])
             messages.append(["role": "assistant", "content": assistantResponse])
         }
 
-        // Build current message with all labeled images + prompt
         var contentBlocks: [[String: Any]] = []
         for image in images {
             contentBlocks.append([
@@ -139,18 +181,200 @@ class ClaudeAPI {
         ])
         messages.append(["role": "user", "content": contentBlocks])
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": model,
-            "max_tokens": 1024,
-            "stream": true,
+            "max_tokens": maxTokens,
             "system": systemPrompt,
             "messages": messages
         ]
+        if stream {
+            body["stream"] = true
+        }
+        return body
+    }
+
+    /// OpenAI chat-completions body. Images become `image_url` data URLs inside
+    /// the final user message; the system prompt is the first system message.
+    private func buildOpenAICompatibleBody(
+        systemPrompt: String,
+        conversationHistory: [(userPlaceholder: String, assistantResponse: String)],
+        images: [(data: Data, label: String)],
+        userPrompt: String,
+        maxTokens: Int,
+        stream: Bool
+    ) -> [String: Any] {
+        var messages: [[String: Any]] = []
+        messages.append(["role": "system", "content": systemPrompt])
+        for (userPlaceholder, assistantResponse) in conversationHistory {
+            messages.append(["role": "user", "content": userPlaceholder])
+            messages.append(["role": "assistant", "content": assistantResponse])
+        }
+
+        var content: [[String: Any]] = []
+        for image in images {
+            let mediaType = detectImageMediaType(for: image.data)
+            content.append([
+                "type": "image_url",
+                "image_url": [
+                    "url": "data:\(mediaType);base64,\(image.data.base64EncodedString())"
+                ]
+            ])
+            content.append([
+                "type": "text",
+                "text": image.label
+            ])
+        }
+        content.append([
+            "type": "text",
+            "text": userPrompt
+        ])
+        messages.append(["role": "user", "content": content])
+
+        var body: [String: Any] = [
+            "model": model,
+            "max_tokens": maxTokens,
+            "messages": messages
+        ]
+        if stream {
+            body["stream"] = true
+        }
+        return body
+    }
+
+    private func buildRequestBody(
+        systemPrompt: String,
+        conversationHistory: [(userPlaceholder: String, assistantResponse: String)],
+        images: [(data: Data, label: String)],
+        userPrompt: String,
+        maxTokens: Int,
+        stream: Bool
+    ) -> [String: Any] {
+        switch apiStyle {
+        case .anthropic:
+            return buildAnthropicBody(
+                systemPrompt: systemPrompt,
+                conversationHistory: conversationHistory,
+                images: images,
+                userPrompt: userPrompt,
+                maxTokens: maxTokens,
+                stream: stream
+            )
+        case .openAICompatible:
+            return buildOpenAICompatibleBody(
+                systemPrompt: systemPrompt,
+                conversationHistory: conversationHistory,
+                images: images,
+                userPrompt: userPrompt,
+                maxTokens: maxTokens,
+                stream: stream
+            )
+        }
+    }
+
+    // MARK: - SSE parsing
+
+    /// Extracts the text chunk of one SSE `data:` payload, per wire format.
+    private func textChunk(fromSSEPayload jsonString: String) -> String? {
+        guard jsonString != "[DONE]" else { return nil }
+        guard let jsonData = jsonString.data(using: .utf8),
+              let payload = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            return nil
+        }
+
+        switch apiStyle {
+        case .anthropic:
+            guard let eventType = payload["type"] as? String else { return nil }
+            guard eventType == "content_block_delta",
+                  let delta = payload["delta"] as? [String: Any],
+                  let deltaType = delta["type"] as? String,
+                  deltaType == "text_delta" else {
+                return nil
+            }
+            return delta["text"] as? String
+
+        case .openAICompatible:
+            // {"choices":[{"delta":{"content":"..."}}]}
+            guard let choices = payload["choices"] as? [[String: Any]],
+                  let first = choices.first else {
+                return nil
+            }
+            let delta = first["delta"] as? [String: Any]
+            if let content = delta?["content"] as? String, !content.isEmpty {
+                return content
+            }
+            // Some compatible servers put the whole message in non-streaming
+            // "message" even on stream; ignore anything else.
+            return nil
+        }
+    }
+
+    /// Extracts the assistant text from a non-streaming response body.
+    private func extractText(fromNonStreamingData data: Data) throws -> String {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(
+                domain: "ClaudeAPI",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid response format"]
+            )
+        }
+
+        switch apiStyle {
+        case .anthropic:
+            guard let content = json["content"] as? [[String: Any]],
+                  let textBlock = content.first(where: { ($0["type"] as? String) == "text" }),
+                  let text = textBlock["text"] as? String else {
+                throw NSError(
+                    domain: "ClaudeAPI",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid response format"]
+                )
+            }
+            return text
+
+        case .openAICompatible:
+            guard let choices = json["choices"] as? [[String: Any]],
+                  let first = choices.first,
+                  let message = first["message"] as? [String: Any],
+                  let text = message["content"] as? String, !text.isEmpty else {
+                throw NSError(
+                    domain: "ClaudeAPI",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid response format"]
+                )
+            }
+            return text
+        }
+    }
+
+    // MARK: - Public API
+
+    /// Send a vision request to the configured LLM with streaming.
+    /// Calls `onTextChunk` on the main actor each time new text arrives so the UI updates progressively.
+    /// Returns the full accumulated text and total duration when the stream completes.
+    func analyzeImageStreaming(
+        images: [(data: Data, label: String)],
+        systemPrompt: String,
+        conversationHistory: [(userPlaceholder: String, assistantResponse: String)] = [],
+        userPrompt: String,
+        onTextChunk: @MainActor @Sendable (String) -> Void
+    ) async throws -> (text: String, duration: TimeInterval) {
+        let startTime = Date()
+
+        var request = makeAPIRequest()
+
+        let body = buildRequestBody(
+            systemPrompt: systemPrompt,
+            conversationHistory: conversationHistory,
+            images: images,
+            userPrompt: userPrompt,
+            maxTokens: 1024,
+            stream: true
+        )
 
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         request.httpBody = bodyData
         let payloadMB = Double(bodyData.count) / 1_048_576.0
-        print("🌐 Claude streaming request: \(String(format: "%.1f", payloadMB))MB, \(images.count) image(s)")
+        print("🌐 LLM (\(apiStyle == .anthropic ? "anthropic" : "openai-compat")) streaming request: \(String(format: "%.1f", payloadMB))MB, \(images.count) image(s)")
 
         // Use bytes streaming for SSE (Server-Sent Events)
         let (byteStream, response) = try await session.bytes(for: request)
@@ -185,26 +409,11 @@ class ClaudeAPI {
             guard line.hasPrefix("data: ") else { continue }
             let jsonString = String(line.dropFirst(6)) // Drop "data: " prefix
 
-            // End of stream marker
-            guard jsonString != "[DONE]" else { break }
-
-            guard let jsonData = jsonString.data(using: .utf8),
-                  let eventPayload = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-                  let eventType = eventPayload["type"] as? String else {
-                continue
-            }
-
-            // We care about content_block_delta events that contain text chunks
-            if eventType == "content_block_delta",
-               let delta = eventPayload["delta"] as? [String: Any],
-               let deltaType = delta["type"] as? String,
-               deltaType == "text_delta",
-               let textChunk = delta["text"] as? String {
-                accumulatedResponseText += textChunk
-                // Send the accumulated text so far to the UI for progressive rendering
-                let currentAccumulatedText = accumulatedResponseText
-                await onTextChunk(currentAccumulatedText)
-            }
+            guard let textChunk = textChunk(fromSSEPayload: jsonString) else { continue }
+            accumulatedResponseText += textChunk
+            // Send the accumulated text so far to the UI for progressive rendering
+            let currentAccumulatedText = accumulatedResponseText
+            await onTextChunk(currentAccumulatedText)
         }
 
         let duration = Date().timeIntervalSince(startTime)
@@ -222,45 +431,19 @@ class ClaudeAPI {
 
         var request = makeAPIRequest()
 
-        var messages: [[String: Any]] = []
-        for (userPlaceholder, assistantResponse) in conversationHistory {
-            messages.append(["role": "user", "content": userPlaceholder])
-            messages.append(["role": "assistant", "content": assistantResponse])
-        }
-
-        // Build current message with all labeled images + prompt
-        var contentBlocks: [[String: Any]] = []
-        for image in images {
-            contentBlocks.append([
-                "type": "image",
-                "source": [
-                    "type": "base64",
-                    "media_type": detectImageMediaType(for: image.data),
-                    "data": image.data.base64EncodedString()
-                ]
-            ])
-            contentBlocks.append([
-                "type": "text",
-                "text": image.label
-            ])
-        }
-        contentBlocks.append([
-            "type": "text",
-            "text": userPrompt
-        ])
-        messages.append(["role": "user", "content": contentBlocks])
-
-        let body: [String: Any] = [
-            "model": model,
-            "max_tokens": 256,
-            "system": systemPrompt,
-            "messages": messages
-        ]
+        let body = buildRequestBody(
+            systemPrompt: systemPrompt,
+            conversationHistory: conversationHistory,
+            images: images,
+            userPrompt: userPrompt,
+            maxTokens: 256,
+            stream: false
+        )
 
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         request.httpBody = bodyData
         let payloadMB = Double(bodyData.count) / 1_048_576.0
-        print("🌐 Claude request: \(String(format: "%.1f", payloadMB))MB, \(images.count) image(s)")
+        print("🌐 LLM (\(apiStyle == .anthropic ? "anthropic" : "openai-compat")) request: \(String(format: "%.1f", payloadMB))MB, \(images.count) image(s)")
 
         let (data, response) = try await session.data(for: request)
 
@@ -274,16 +457,7 @@ class ClaudeAPI {
             )
         }
 
-        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        guard let content = json?["content"] as? [[String: Any]],
-              let textBlock = content.first(where: { ($0["type"] as? String) == "text" }),
-              let text = textBlock["text"] as? String else {
-            throw NSError(
-                domain: "ClaudeAPI",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid response format"]
-            )
-        }
+        let text = try extractText(fromNonStreamingData: data)
 
         let duration = Date().timeIntervalSince(startTime)
         return (text: text, duration: duration)

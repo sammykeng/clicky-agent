@@ -74,6 +74,16 @@ enum ClickyAnalytics {
         PostHogSDK.shared.capture("push_to_talk_started")
     }
 
+    // MARK: - Chat Bar
+
+    static func trackChatBarOpened() {
+        PostHogSDK.shared.capture("chat_bar_opened")
+    }
+
+    static func trackChatBarSubmitted() {
+        PostHogSDK.shared.capture("chat_bar_submitted")
+    }
+
     /// User released the shortcut — transcript is being finalized.
     static func trackPushToTalkReleased() {
         PostHogSDK.shared.capture("push_to_talk_released")

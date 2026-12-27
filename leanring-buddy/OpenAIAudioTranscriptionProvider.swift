@@ -83,7 +83,6 @@ private final class OpenAIAudioTranscriptionSession: BuddyStreamingTranscription
     private var hasRequestedFinalTranscript = false
     private var hasDeliveredFinalTranscript = false
     private var isCancelled = false
-    private var transcriptionUploadTask: Task<Void, Never>?
 
     init(
         apiKey: String,
@@ -125,19 +124,24 @@ private final class OpenAIAudioTranscriptionSession: BuddyStreamingTranscription
             self.hasRequestedFinalTranscript = true
 
             let bufferedPCM16AudioData = self.bufferedPCM16AudioData
-            self.transcriptionUploadTask = Task { [weak self] in
+            // Fire-and-forget: the task re-checks isCancelled at every step,
+            // and cancelling the in-flight HTTP upload is done through
+            // urlSession.invalidateAndCancel(). Deliberately NOT stored in a
+            // var — a stored Task read from cancel()/deinit on other threads
+            // is a data race that corrupted the heap (voice-mode crash).
+            Task { [weak self] in
                 await self?.transcribeBufferedAudio(bufferedPCM16AudioData)
             }
         }
     }
 
     func cancel() {
-        stateQueue.async {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
             self.isCancelled = true
             self.bufferedPCM16AudioData.removeAll(keepingCapacity: false)
         }
 
-        transcriptionUploadTask?.cancel()
         urlSession.invalidateAndCancel()
     }
 
@@ -232,9 +236,13 @@ private final class OpenAIAudioTranscriptionSession: BuddyStreamingTranscription
             value: modelName,
             usingBoundary: boundary
         )
+        // Follow the panel's Language setting so mic input and spoken output
+        // agree (e.g. "vi-VN" → "vi"). Read via UserDefaults (thread-safe)
+        // because this runs off the main actor; TTSSettings is MainActor-bound.
+        let storedLanguageRaw = UserDefaults.standard.string(forKey: "tts.language")
         requestBodyData.appendMultipartFormField(
             named: "language",
-            value: "en",
+            value: TTSLanguage.from(raw: storedLanguageRaw).iso639Code,
             usingBoundary: boundary
         )
         requestBodyData.appendMultipartFormField(
@@ -275,14 +283,30 @@ private final class OpenAIAudioTranscriptionSession: BuddyStreamingTranscription
         """
     }
 
+    /// Check-and-set runs on stateQueue; the consumer callback fires outside
+    /// the queue. This var is mutated ONLY here (under stateQueue).
     private func deliverFinalTranscript(_ transcriptText: String) {
-        guard !hasDeliveredFinalTranscript else { return }
-        hasDeliveredFinalTranscript = true
+        let shouldDeliver = stateQueue.sync { () -> Bool in
+            guard !hasDeliveredFinalTranscript else { return false }
+            hasDeliveredFinalTranscript = true
+            return true
+        }
+        guard shouldDeliver else { return }
         onFinalTranscriptReady(transcriptText)
     }
 
     deinit {
-        cancel()
+        // THREAD-SAFETY RULES (the old deinit called cancel(), which enqueued
+        // a block capturing self and read transcriptionUploadTask from the
+        // deinit thread — exactly the SIGABRT in swift_deallocClassInstance
+        // seen in the voice-mode crash logs):
+        // 1. deinit runs on whichever thread dropped the last strong ref.
+        // 2. NEVER enqueue a block capturing self from deinit.
+        // 3. The only call made here is URLSession.invalidateAndCancel(),
+        //    which is documented thread-safe. In-flight uploads throw when
+        //    the session is invalidated; the task's isCancelled guards
+        //    swallow the resulting error callbacks.
+        urlSession.invalidateAndCancel()
     }
 }
 

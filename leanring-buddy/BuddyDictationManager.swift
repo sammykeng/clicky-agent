@@ -14,7 +14,7 @@ import Foundation
 import Speech
 
 enum BuddyPushToTalkShortcut {
-    enum ShortcutOption {
+    enum ShortcutOption: String, CaseIterable {
         case shiftFunction
         case controlOption
         case shiftControl
@@ -92,10 +92,27 @@ enum BuddyPushToTalkShortcut {
         case keyUp
     }
 
-    static let currentShortcutOption: ShortcutOption = .controlOption
+    /// The user-selected push-to-talk shortcut. Persisted to UserDefaults so
+    /// the choice survives app restarts, and picked up live by the event tap
+    /// (which re-reads it on every event).
+    private static let shortcutDefaultsKey = "buddyPushToTalkShortcutOption"
+
+    static var currentShortcutOption: ShortcutOption = {
+        let raw = UserDefaults.standard.string(forKey: shortcutDefaultsKey)
+        return ShortcutOption(rawValue: raw ?? "") ?? .controlOption
+    }()
+
+    /// Called by the panel's shortcut dropdown. Persists the choice and makes
+    /// it effective immediately — no monitor restart needed, because
+    /// shortcutTransition reads currentShortcutOption on every event.
+    static func setCurrentShortcutOption(_ option: ShortcutOption) {
+        currentShortcutOption = option
+        UserDefaults.standard.set(option.rawValue, forKey: shortcutDefaultsKey)
+    }
+
     static let pushToTalkKeyCode: UInt16 = 49 // Space
-    static let pushToTalkDisplayText = currentShortcutOption.displayText
-    static let pushToTalkTooltipText = "push to talk (\(pushToTalkDisplayText))"
+    static var pushToTalkDisplayText: String { currentShortcutOption.displayText }
+    static var pushToTalkTooltipText: String { "push to talk (\(pushToTalkDisplayText))" }
 
     static func shortcutTransition(
         for event: NSEvent,
@@ -529,6 +546,14 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                     guard let self else { return }
                     self.latestRecognizedText = transcriptText
 
+                    // Live stream: the VAD cut an utterance and is waiting for
+                    // this flush — hand it to the pipeline (which restarts the
+                    // session). Must run before the push-to-talk branch below.
+                    if self.liveIsFinalizingUtterance {
+                        self.deliverLiveUtterance(finalTranscriptText: transcriptText)
+                        return
+                    }
+
                     if self.isFinalizingTranscript {
                         self.finishCurrentDictationSessionIfNeeded(
                             shouldSubmitFinalDraft: self.shouldAutomaticallySubmitFinalDraft
@@ -561,6 +586,24 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
     private func handleRecognitionError(_ error: Error) {
         if hasFinishedCurrentDictationSession {
+            return
+        }
+
+        // Live stream: never tear down the always-on session — log, restart
+        // (delivering an empty utterance when one was being finalized), and
+        // keep listening. cancelCurrentDictation here would silently kill
+        // live mode.
+        if isLiveStreamActive {
+            print("❌ Live stream transcription error (\(transcriptionProvider.displayName)): \(error)")
+            lastErrorMessage = userFacingErrorMessage(
+                from: error,
+                fallback: "live transcription hiccuped — still listening."
+            )
+            if liveIsFinalizingUtterance {
+                deliverLiveUtterance(finalTranscriptText: nil)
+            } else {
+                restartLiveSession()
+            }
             return
         }
 
@@ -717,6 +760,10 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                     max(CGFloat(boostedLevel), Self.recordedAudioPowerHistoryBaselineLevel)
                 )
             }
+
+            // Live stream VAD: every buffer's RMS feeds the silence-cut state
+            // machine when always-on listening is enabled.
+            self.processLiveVADSample(level: boostedLevel)
         }
     }
 
@@ -731,6 +778,256 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         }
 
         recordedAudioPowerHistory = updatedRecordedAudioPowerHistory
+    }
+
+    // MARK: - Live Stream Mode
+
+    /// True while the always-on listening session is running. In this mode
+    /// the mic never waits for a keybind: speech is detected by VAD, cut on
+    /// a pause, and each utterance is handed to the companion pipeline.
+    @Published private(set) var isLiveStreamActive = false
+
+    /// True while live VAD currently detects speech — drives the "listening"
+    /// visual state without any key being held.
+    @Published private(set) var isLiveSpeaking = false
+
+    /// Live VAD tuning. Speech = a sample above the threshold; an utterance
+    /// is cut after ~0.9s of continuous silence (or 20s hard cap so rambling
+    /// can't queue forever). Suppression (TTS playing) pauses the whole VAD
+    /// so the buddy never transcribes its own voice.
+    private static let liveSpeechThresholdLevel: CGFloat = 0.05
+    private static let liveSilenceCutSeconds: TimeInterval = 0.9
+    private static let liveMaxUtteranceSeconds: TimeInterval = 20
+    /// Upper bound for waiting on a batch provider's final transcript after a
+    /// VAD cut (see cutLiveUtterance). Keeps dead air bounded if the STT
+    /// server stalls — listening restarts and the next utterance still works.
+    private static let liveFinalizeTimeoutSeconds: TimeInterval = 6
+
+    private var liveOnUtterance: ((String) -> Void)?
+    private var liveOnSpeechStateChange: ((Bool) -> Void)?
+    private var liveIsSuppressed: (() -> Bool)?
+    private var liveSpeechInProgress = false
+    private var liveSpeechStartedAt: Date?
+    private var liveSilenceStartedAt: Date?
+    private var liveWasSuppressed = false
+    /// True between a VAD cut and the batch provider's final transcript
+    /// arriving (or the timeout firing). Guards against double cuts and
+    /// against restarting the session while the flush is in flight.
+    private var liveIsFinalizingUtterance = false
+    private var liveFinalizeTimeoutWorkItem: DispatchWorkItem?
+
+    /// Starts continuous listening. Callbacks:
+    /// - isSuppressed: polled per audio sample — true while TTS is playing so
+    ///   the buddy doesn't transcribe itself.
+    /// - onSpeechStateChange: speech detection toggled (drives listening UI).
+    /// - onUtterance: a complete utterance was cut (silence after speech).
+    func startLiveStream(
+        isSuppressed: @escaping () -> Bool,
+        onSpeechStateChange: @escaping (Bool) -> Void,
+        onUtterance: @escaping (String) -> Void
+    ) async {
+        guard !isLiveStreamActive else { return }
+
+        guard await requestMicrophoneAndSpeechPermissionsWithoutDuplicatePrompts() else {
+            print("🎙️ Live stream: permissions missing")
+            lastErrorMessage = "microphone permission is required for live listening."
+            return
+        }
+
+        liveIsSuppressed = isSuppressed
+        liveOnSpeechStateChange = onSpeechStateChange
+        liveOnUtterance = onUtterance
+        liveSpeechInProgress = false
+        liveSpeechStartedAt = nil
+        liveSilenceStartedAt = nil
+        liveWasSuppressed = false
+        liveIsFinalizingUtterance = false
+        liveFinalizeTimeoutWorkItem?.cancel()
+        liveFinalizeTimeoutWorkItem = nil
+        isLiveStreamActive = true
+
+        await openLiveSession()
+    }
+
+    /// Stops continuous listening and tears the audio session down.
+    func stopLiveStream() {
+        guard isLiveStreamActive else { return }
+        isLiveStreamActive = false
+        setLiveSpeaking(false)
+        liveOnUtterance = nil
+        liveOnSpeechStateChange = nil
+        liveIsSuppressed = nil
+        liveSpeechInProgress = false
+        liveSpeechStartedAt = nil
+        liveSilenceStartedAt = nil
+        liveWasSuppressed = false
+        liveIsFinalizingUtterance = false
+        liveFinalizeTimeoutWorkItem?.cancel()
+        liveFinalizeTimeoutWorkItem = nil
+
+        audioEngine.stop()
+        audioEngine.inputNode.removeTap(onBus: 0)
+        activeTranscriptionSession?.cancel()
+        activeTranscriptionSession = nil
+        print("🎙️ Live stream: stopped")
+    }
+
+    private func openLiveSession() async {
+        guard isLiveStreamActive else { return }
+        latestRecognizedText = ""
+        do {
+            try await startRecognitionSession()
+            print("🎙️ Live stream: session listening")
+        } catch {
+            print("❌ Live stream: failed to start session: \(error)")
+            lastErrorMessage = "couldn't start live listening. toggle it off and on again."
+            stopLiveStream()
+        }
+    }
+
+    /// Cuts the current utterance and hands it to the pipeline. Streaming
+    /// providers (Apple/AssemblyAI) already have the text — deliver it right
+    /// away. Batch providers (Whisper/OpenAI) only produce text after their
+    /// buffered audio is flushed, so restart the delivery: request the final
+    /// transcript and wait for onFinalTranscriptReady (see deliverLiveUtterance).
+    /// Restarting the session BEFORE the flush would cancel the in-flight
+    /// upload and drop the utterance — the bug behind "live listens, then
+    /// goes idle, never acts".
+    private func cutLiveUtterance() {
+        // A batch provider's final transcript is still in flight — speech
+        // during this window belongs to the NEXT utterance, don't cut again.
+        guard !liveIsFinalizingUtterance else { return }
+
+        liveSpeechInProgress = false
+        liveSpeechStartedAt = nil
+        liveSilenceStartedAt = nil
+        setLiveSpeaking(false)
+
+        let interimText = latestRecognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard interimText.isEmpty else {
+            let utterance = interimText
+            let callback = liveOnUtterance
+            restartLiveSession()
+            callback?(utterance)
+            return
+        }
+
+        liveIsFinalizingUtterance = true
+        activeTranscriptionSession?.requestFinalTranscript()
+
+        // Live mode shouldn't freeze listening for long: cap the wait well
+        // under the push-to-talk fallback (Whisper reports 30s for long holds,
+        // but live utterances are short clips that finish in ~2s).
+        let finalizeTimeout = min(
+            activeTranscriptionSession?.finalTranscriptFallbackDelaySeconds
+                ?? Self.liveFinalizeTimeoutSeconds,
+            Self.liveFinalizeTimeoutSeconds
+        )
+        let finalizeTimeoutWorkItem = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.deliverLiveUtterance(finalTranscriptText: nil)
+            }
+        }
+        liveFinalizeTimeoutWorkItem = finalizeTimeoutWorkItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + finalizeTimeout, execute: finalizeTimeoutWorkItem)
+
+        print("🎙️ Live stream: utterance cut — waiting up to \(String(format: "%.1f", finalizeTimeout))s for the final transcript")
+    }
+
+    /// Hands a finished live utterance to the pipeline and reopens the session.
+    /// Runs on the main actor (the final-transcript callback and the timeout
+    /// both hop there). The liveIsFinalizingUtterance flag makes this
+    /// idempotent: whichever of {final transcript, timeout} arrives first wins.
+    private func deliverLiveUtterance(finalTranscriptText: String?) {
+        guard liveIsFinalizingUtterance else { return }
+        liveFinalizeTimeoutWorkItem?.cancel()
+        liveFinalizeTimeoutWorkItem = nil
+        liveIsFinalizingUtterance = false
+
+        let utterance = (finalTranscriptText ?? latestRecognizedText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        latestRecognizedText = ""
+
+        let callback = liveOnUtterance
+        restartLiveSession()
+
+        guard !utterance.isEmpty else {
+            print("🎙️ Live stream: no transcript in time — listening restarted")
+            return
+        }
+        callback?(utterance)
+    }
+
+    /// Reopens the transcription session mid-stream (clean slate per utterance).
+    private func restartLiveSession() {
+        guard isLiveStreamActive else { return }
+        audioEngine.stop()
+        audioEngine.inputNode.removeTap(onBus: 0)
+        activeTranscriptionSession?.cancel()
+        activeTranscriptionSession = nil
+        latestRecognizedText = ""
+
+        Task { @MainActor [weak self] in
+            await self?.openLiveSession()
+        }
+    }
+
+    private func setLiveSpeaking(_ speaking: Bool) {
+        guard isLiveSpeaking != speaking else { return }
+        isLiveSpeaking = speaking
+        liveOnSpeechStateChange?(speaking)
+    }
+
+    /// VAD state machine, fed one RMS sample per audio buffer while live mode
+    /// is active. Runs on the main actor (called from updateAudioPowerLevel).
+    private func processLiveVADSample(level: Float) {
+        guard isLiveStreamActive else { return }
+
+        // Buddy is talking — don't transcribe our own voice. Pause VAD and
+        // wait for playback to end; any text heard during playback is dropped
+        // when suppression lifts (session restart clears the transcript).
+        if liveIsSuppressed?() == true {
+            liveWasSuppressed = true
+            liveSpeechInProgress = false
+            liveSpeechStartedAt = nil
+            liveSilenceStartedAt = nil
+            setLiveSpeaking(false)
+            return
+        }
+
+        // Suppression just lifted — TTS finished. Restart for a clean slate.
+        // Skip the restart while an utterance flush is in flight: restarting
+        // here would cancel the final transcript we're waiting on.
+        if liveWasSuppressed {
+            liveWasSuppressed = false
+            if !liveIsFinalizingUtterance {
+                restartLiveSession()
+            }
+            return
+        }
+
+        let now = Date()
+
+        if level >= Float(Self.liveSpeechThresholdLevel) {
+            liveSilenceStartedAt = nil
+            if !liveSpeechInProgress {
+                liveSpeechInProgress = true
+                liveSpeechStartedAt = now
+                setLiveSpeaking(true)
+            } else if let startedAt = liveSpeechStartedAt,
+                      now.timeIntervalSince(startedAt) >= Self.liveMaxUtteranceSeconds {
+                // Hard cap — cut regardless of ongoing speech.
+                cutLiveUtterance()
+            }
+        } else if liveSpeechInProgress {
+            if liveSilenceStartedAt == nil {
+                liveSilenceStartedAt = now
+            } else if let silenceStartedAt = liveSilenceStartedAt,
+                      now.timeIntervalSince(silenceStartedAt) >= Self.liveSilenceCutSeconds {
+                // Speech followed by a real pause — that's an utterance.
+                cutLiveUtterance()
+            }
+        }
     }
 
     private func requestMicrophoneAndSpeechPermissionsIfNeeded() async -> Bool {

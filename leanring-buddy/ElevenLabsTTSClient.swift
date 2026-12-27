@@ -3,24 +3,54 @@
 //  leanring-buddy
 //
 //  Streams text-to-speech audio from ElevenLabs and plays it back
-//  through the system audio output. Uses the streaming endpoint so
-//  playback begins before the full audio has been generated.
+//  through the system audio output. Two transports:
+//
+//  - proxy: the bundled worker's /tts endpoint (keyless, used when the
+//    user hasn't saved their own ElevenLabs API key).
+//  - direct: api.elevenlabs.io /v1/text-to-speech/{voice_id} with the
+//    user's key (xi-api-key header) and voice ID from the settings panel.
+//
+//  Playback starts as soon as the audio arrives, so speakText returns
+//  while audio is still playing; poll isPlaying or call stopPlayback().
 //
 
 import AVFoundation
 import Foundation
 
 @MainActor
-final class ElevenLabsTTSClient {
+final class ElevenLabsTTSClient: TTSEngineClient {
     private let proxyURL: URL
+    private let directAPIKey: String
+    private let directVoiceID: String
+    private let model: String
+    private let speed: Double
     private let session: URLSession
 
     /// The audio player for the current TTS playback. Kept alive so the
     /// audio finishes playing even if the caller doesn't hold a reference.
     private var audioPlayer: AVAudioPlayer?
 
+    /// Worker-proxy transport (bundled, keyless).
     init(proxyURL: String) {
         self.proxyURL = URL(string: proxyURL)!
+        self.directAPIKey = ""
+        self.directVoiceID = ""
+        self.model = "eleven_flash_v2_5"
+        self.speed = 1.0
+
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        self.session = URLSession(configuration: configuration)
+    }
+
+    /// Direct api.elevenlabs.io transport with the user's own key + voice.
+    init(direct apiKey: String, voiceID: String, model: String, speed: Double) {
+        self.proxyURL = URL(string: "https://api.elevenlabs.io/v1/text-to-speech/\(voiceID)?output_format=mp3_44100_128")!
+        self.directAPIKey = apiKey
+        self.directVoiceID = voiceID
+        self.model = model
+        self.speed = speed
 
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 30
@@ -35,13 +65,17 @@ final class ElevenLabsTTSClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
+        if !directAPIKey.isEmpty {
+            request.setValue(directAPIKey, forHTTPHeaderField: "xi-api-key")
+        }
 
         let body: [String: Any] = [
             "text": text,
-            "model_id": "eleven_flash_v2_5",
+            "model_id": model,
             "voice_settings": [
                 "stability": 0.5,
-                "similarity_boost": 0.75
+                "similarity_boost": 0.75,
+                "speed": speed
             ]
         ]
 

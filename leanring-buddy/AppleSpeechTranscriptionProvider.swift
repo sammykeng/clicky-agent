@@ -43,6 +43,7 @@ final class AppleSpeechTranscriptionProvider: BuddyTranscriptionProvider {
 
     private static func makeBestAvailableSpeechRecognizer() -> SFSpeechRecognizer? {
         let preferredLocales = [
+            Locale(identifier: "vi-VN"),
             Locale.autoupdatingCurrent,
             Locale(identifier: "en-US")
         ]

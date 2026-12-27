@@ -34,6 +34,7 @@ enum BuddyTranscriptionProviderFactory {
         case assemblyAI = "assemblyai"
         case openAI = "openai"
         case appleSpeech = "apple"
+        case whisper = "whisper"
     }
 
     static func makeDefaultProvider() -> any BuddyTranscriptionProvider {
@@ -50,9 +51,14 @@ enum BuddyTranscriptionProviderFactory {
 
         let assemblyAIProvider = AssemblyAIStreamingTranscriptionProvider()
         let openAIProvider = OpenAIAudioTranscriptionProvider()
+        let whisperProvider = WhisperStreamingTranscriptionProvider()
 
         if preferredProvider == .appleSpeech {
             return AppleSpeechTranscriptionProvider()
+        }
+
+        if preferredProvider == .whisper {
+            return whisperProvider
         }
 
         if preferredProvider == .assemblyAI {
@@ -93,6 +99,12 @@ enum BuddyTranscriptionProviderFactory {
 
         if openAIProvider.isConfigured {
             return openAIProvider
+        }
+
+        // Local Whisper is free and unlimited — prefer it over the on-device
+        // Apple Speech fallback whenever neither cloud key is configured.
+        if whisperProvider.isConfigured {
+            return whisperProvider
         }
 
         return AppleSpeechTranscriptionProvider()

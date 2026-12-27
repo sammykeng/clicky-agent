@@ -88,24 +88,32 @@ enum DS {
         static let blue900 = Color(hex: "#1e3a8a")
         static let blue950 = Color(hex: "#172554")
 
-        // ── Accent (derived from blue scale) ───────────────────────
-        // The primary fill is Blue 600; hover darkens to Blue 700.
+        // ── Tailwind Slate Scale (muted gray) ──────────────────────
+        static let slate300 = Color(hex: "#cbd5e1")
+        static let slate400 = Color(hex: "#94a3b8")
+        static let slate500 = Color(hex: "#64748b")
+        static let slate600 = Color(hex: "#475569")
+        static let slate700 = Color(hex: "#334155")
+        static let slate800 = Color(hex: "#1e293b")
+
+        // ── Accent (derived from slate scale — muted gray, per user pref) ──
+        // The primary fill is Slate 600; hover darkens to Slate 700.
 
         /// Accent fill — used for solid button backgrounds.
-        /// #2563eb → ~5.1:1 contrast with white text (WCAG AA).
-        static let accent = blue600
+        /// #475569 → ~6.9:1 contrast with white text (WCAG AA+).
+        static let accent = slate600
 
-        /// Accent hover — slightly darker blue for hover state.
-        /// #1d4ed8 → ~6.5:1 contrast with white text (WCAG AA+).
-        static let accentHover = blue700
+        /// Accent hover — slightly darker slate for hover state.
+        /// #334155 → ~9:1 contrast with white text (WCAG AAA).
+        static let accentHover = slate700
 
-        /// Accent text — bright blue used for accent-colored text and icons
+        /// Accent text — muted slate used for accent-colored text and icons
         /// on dark backgrounds (links, active nav items, highlighted labels).
-        static let accentText = blue400
+        static let accentText = slate300
 
         /// Very subtle accent tint — used for selected item backgrounds (e.g. current step
         /// in the sidebar). Low opacity so it doesn't overpower.
-        static let accentSubtle = blue500.opacity(0.10)
+        static let accentSubtle = slate500.opacity(0.16)
 
         // ── Semantic Colors ──────────────────────────────────────────
 
@@ -129,19 +137,18 @@ enum DS {
         static let warningText = Color(hex: "#F1A10D")        // Radix Amber 11
 
         /// Info/feature highlight — used for prompt card headers, code highlights.
-        /// Lighter than accentText so informational elements are visually distinct
-        /// from interactive accent-colored elements.
-        static let info = Color(hex: "#70B8FF")               // Radix Blue 9
+        /// Muted slate so informational elements stay visually distinct from
+        /// interactive accent-colored elements without introducing blue.
+        static let info = Color(hex: "#9BA6B2")
 
-        /// Inline code text color — slightly brighter blue for monospace code snippets.
-        static let codeText = Color(hex: "#9DC2FF")           // Radix Blue 11 variant
+        /// Inline code text color — slightly brighter neutral for monospace code snippets.
+        static let codeText = Color(hex: "#B7C0C9")
 
         // ── Overlay Cursor ───────────────────────────────────────────
 
-        /// The blue cursor/bubble color used in OverlayWindow.
-        /// Kept distinct from the accent since it serves a different purpose
-        /// (screen overlay vs in-app UI).
-        static let overlayCursorBlue = Color(hex: "#3380FF")
+        /// The cursor/bubble color used in OverlayWindow — muted gray (slate-400),
+        /// per user preference for a subdued palette (was vivid blue #3380FF).
+        static let overlayCursorBlue = Color(hex: "#94a3b8")
 
         // ── Floating Button Gradient ─────────────────────────────────
 
@@ -155,12 +162,12 @@ enum DS {
         // ── Help Chat ──────────────────────────────────────────────
 
         /// User message bubble background in the help chat.
-        /// Blue 800 — deep blue that's clearly distinct from the dark surface
+        /// Slate 700 — dark muted gray that's clearly distinct from the dark surface
         /// while keeping white text highly readable (~9:1 contrast).
-        static let helpChatUserBubble = blue800
+        static let helpChatUserBubble = slate700
 
         /// Slightly lighter variant for hover/pressed states on user bubbles.
-        static let helpChatUserBubbleHover = blue700
+        static let helpChatUserBubbleHover = slate600
 
         /// Footer/backdrop behind the floating help chat.
         /// Slightly lighter than the main window background so the chat zone reads

@@ -33,7 +33,7 @@ final class MenuBarPanelManager: NSObject {
 
     private let companionManager: CompanionManager
     private let panelWidth: CGFloat = 320
-    private let panelHeight: CGFloat = 380
+    private let panelHeight: CGFloat = 620
 
     init(companionManager: CompanionManager) {
         self.companionManager = companionManager

@@ -23,7 +23,12 @@ enum CompanionVoiceState {
 
 @MainActor
 final class CompanionManager: ObservableObject {
-    @Published private(set) var voiceState: CompanionVoiceState = .idle
+    @Published private(set) var voiceState: CompanionVoiceState = .idle {
+        didSet {
+            guard oldValue != voiceState else { return }
+            AIDebugLog.shared.log(.stage, "state: \(oldValue) → \(voiceState)")
+        }
+    }
     @Published private(set) var lastTranscript: String?
     @Published private(set) var currentAudioPowerLevel: CGFloat = 0
     @Published private(set) var hasAccessibilityPermission = false
@@ -68,17 +73,32 @@ final class CompanionManager: ObservableObject {
     // Response text is now displayed inline on the cursor overlay via
     // streamingResponseText, so no separate response overlay manager is needed.
 
-    /// Base URL for the Cloudflare Worker proxy. All API requests route
-    /// through this so keys never ship in the app binary.
-    private static let workerBaseURL = "https://your-worker-name.your-subdomain.workers.dev"
+    /// Bundled local worker proxy (TTS still routes here; LLM traffic now
+    /// follows the provider the user picked in AI Provider Settings).
+    /// Base URL of the bundled worker (proxies ElevenLabs when the user has
+    /// no key saved). Internal so VoiceTTSSpeaker can build the proxy client.
+    static let workerBaseURL = "http://127.0.0.1:8787"
 
-    private lazy var claudeAPI: ClaudeAPI = {
-        return ClaudeAPI(proxyURL: "\(Self.workerBaseURL)/chat", model: selectedModel)
-    }()
+    private var cachedLLMClient: ClaudeAPI?
+    private var cachedLLMClientConfigKey = ""
 
-    private lazy var elevenLabsTTSClient: ElevenLabsTTSClient = {
-        return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
-    }()
+    /// LLM client, rebuilt whenever the provider configuration changes
+    /// (kind, endpoint, model, or secret). The model + secret the user
+    /// configured in Settings drive every request the agent makes — nothing
+    /// is baked into the binary.
+    var claudeAPI: ClaudeAPI {
+        let configKey = AIProviderSettings.shared.llmClientConfigKey
+        if cachedLLMClient == nil || cachedLLMClientConfigKey != configKey {
+            let client = AIProviderSettings.shared.makeLLMClient()
+            cachedLLMClient = client
+            cachedLLMClientConfigKey = configKey
+        }
+        return cachedLLMClient!
+    }
+
+    /// Routes every spoken response through the TTS engine the user picked
+    /// in the panel's Voice section (ElevenLabs / own server / automatic).
+    private lazy var ttsSpeaker = VoiceTTSSpeaker()
 
     /// Conversation history so Claude remembers prior exchanges within a session.
     /// Each entry is the user's transcript and Claude's response.
@@ -88,7 +108,14 @@ final class CompanionManager: ObservableObject {
     /// speaks again so a new response can begin immediately.
     private var currentResponseTask: Task<Void, Never>?
 
+    /// The detached automation burst (action execution + verification loop).
+    /// Deliberately separate from currentResponseTask — it outlives it so
+    /// actions and speech run concurrently — but double-tap Esc cancels it
+    /// too, stopping the AI mid-click/mid-type.
+    private var automationTask: Task<Void, Never>?
+
     private var shortcutTransitionCancellable: AnyCancellable?
+    private var doubleEscapeCancellable: AnyCancellable?
     private var voiceStateCancellable: AnyCancellable?
     private var audioPowerCancellable: AnyCancellable?
     private var accessibilityCheckTimer: Timer?
@@ -107,14 +134,30 @@ final class CompanionManager: ObservableObject {
     /// Used by the panel to show accurate status text ("Active" vs "Ready").
     @Published private(set) var isOverlayVisible: Bool = false
 
-    /// The Claude model used for voice responses. Persisted to UserDefaults.
-    @Published var selectedModel: String = UserDefaults.standard.string(forKey: "selectedClaudeModel") ?? "claude-sonnet-4-6"
+    /// The LLM model used for voice responses. Mirrors the active provider's
+    /// model from AI Provider Settings (persisted to UserDefaults).
+    @Published var selectedModel: String = AIProviderSettings.shared.model(for: AIProviderSettings.shared.activeKind)
 
     func setSelectedModel(_ model: String) {
         selectedModel = model
         UserDefaults.standard.set(model, forKey: "selectedClaudeModel")
-        claudeAPI.model = model
+        // Persist onto the active provider so the `claudeAPI` rebuild picks
+        // it up on the next request.
+        AIProviderSettings.shared.setModel(model, for: AIProviderSettings.shared.activeKind)
     }
+
+    // MARK: - Chat Bar (typed messages to the AI)
+
+    /// Whether the floating chat bar is currently on screen. Toggled by the
+    /// chat bar shortcut (default option + shift) and from the panel.
+    @Published private(set) var isChatBarVisible = false
+
+    /// Text currently typed in the chat bar. Owned here so the panel could
+    /// also drive it and so state survives hide/show.
+    @Published var chatBarInputText = ""
+
+    private var chatBarWindow: BuddyChatBarWindow?
+    private var chatBarToggleCancellable: AnyCancellable?
 
     /// User preference for whether the Clicky cursor should be shown.
     /// When toggled off, the overlay is hidden and push-to-talk is disabled.
@@ -122,6 +165,91 @@ final class CompanionManager: ObservableObject {
     @Published var isClickyCursorEnabled: Bool = UserDefaults.standard.object(forKey: "isClickyCursorEnabled") == nil
         ? true
         : UserDefaults.standard.bool(forKey: "isClickyCursorEnabled")
+
+    /// Executes computer-control actions (click/type/key/scroll/open/url/draw)
+    /// parsed from Claude's action tags.
+    let actionExecutor = CompanionActionExecutor()
+
+    /// User preference for whether Claude may control the computer
+    /// (mouse, keyboard, launching apps). Persisted; on by default.
+    @Published var isAutomationEnabled: Bool = UserDefaults.standard.object(forKey: "isAutomationEnabled") == nil
+        ? true
+        : UserDefaults.standard.bool(forKey: "isAutomationEnabled")
+
+    func setAutomationEnabled(_ enabled: Bool) {
+        isAutomationEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "isAutomationEnabled")
+    }
+
+    // MARK: - Live Stream (always-on listening)
+
+    /// Live stream mode: the mic is always on and the push-to-talk keybind is
+    /// not needed. Speech is cut into utterances by silence detection and each
+    /// utterance flows through the exact same pipeline as push-to-talk —
+    /// fresh screenshot(s) → LLM → spoken reply → action tags. "Live share
+    /// screen": every utterance sends what's currently on the user's screen.
+    @Published var isLiveStreamEnabled: Bool = UserDefaults.standard.object(forKey: "isLiveStreamEnabled") == nil
+        ? false
+        : UserDefaults.standard.bool(forKey: "isLiveStreamEnabled")
+
+    func setLiveStreamEnabled(_ enabled: Bool) {
+        isLiveStreamEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "isLiveStreamEnabled")
+
+        if enabled {
+            startLiveStreamMode()
+        } else {
+            buddyDictationManager.stopLiveStream()
+            AIDebugLog.shared.log(.stage, "live stream off — back to push-to-talk")
+            if currentResponseTask == nil {
+                voiceState = .idle
+                scheduleTransientHideIfNeeded()
+            }
+        }
+    }
+
+    private func startLiveStreamMode() {
+        AIDebugLog.shared.log(.stage, "live stream on — continuous listening, no keybind needed")
+        print("🎙️ Live stream: starting continuous listening")
+
+        // Keep the cursor overlay visible while live — the listening state
+        // and responses display there.
+        if !isOverlayVisible && isClickyCursorEnabled {
+            overlayWindowManager.hasShownOverlayBefore = true
+            overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
+            isOverlayVisible = true
+        }
+
+        Task { @MainActor in
+            await buddyDictationManager.startLiveStream(
+                isSuppressed: { [weak self] in
+                    // While the buddy speaks, don't listen — it would hear
+                    // and transcribe its own voice.
+                    self?.ttsSpeaker.isPlaying ?? false
+                },
+                onSpeechStateChange: { [weak self] speaking in
+                    guard let self else { return }
+                    guard self.voiceState != .responding else { return }
+                    self.voiceState = speaking ? .listening : .idle
+                },
+                onUtterance: { [weak self] utterance in
+                    guard let self else { return }
+                    self.lastTranscript = utterance
+                    print("🎙️ Live utterance: \(utterance)")
+                    AIDebugLog.shared.log(.user, "[live] \(utterance)")
+                    ClickyAnalytics.trackUserMessageSent(transcript: utterance)
+                    // Same pipeline as push-to-talk: screenshot → LLM → speak.
+                    self.sendTranscriptToClaudeWithScreenshot(transcript: utterance)
+                }
+            )
+
+            // Toggle may have been switched off while the async start was
+            // awaiting permissions — tear down again in that case.
+            if !self.isLiveStreamEnabled {
+                self.buddyDictationManager.stopLiveStream()
+            }
+        }
+    }
 
     func setClickyCursorEnabled(_ enabled: Bool) {
         isClickyCursorEnabled = enabled
@@ -182,6 +310,10 @@ final class CompanionManager: ObservableObject {
         // Eagerly touch the Claude API so its TLS warmup handshake completes
         // well before the onboarding demo fires at ~40s into the video.
         _ = claudeAPI
+
+        // One-shot automation pipeline self-test (parser + coordinate math).
+        // Safe: no clicks/keys executed, only logs. Remove once verified.
+        runAutomationSelfTest()
 
         // If the user already completed onboarding AND all permissions are
         // still granted, show the cursor overlay immediately. If permissions
@@ -295,7 +427,10 @@ final class CompanionManager: ObservableObject {
 
         currentResponseTask?.cancel()
         currentResponseTask = nil
+        automationTask?.cancel()
+        automationTask = nil
         shortcutTransitionCancellable?.cancel()
+        doubleEscapeCancellable?.cancel()
         voiceStateCancellable?.cancel()
         audioPowerCancellable?.cancel()
         accessibilityCheckTimer?.invalidate()
@@ -395,6 +530,61 @@ final class CompanionManager: ObservableObject {
         }
     }
 
+    // MARK: - Automation Self Test
+
+    /// Verifies the full automation pipeline without touching the mouse:
+    /// parses a sample Claude response, converts screenshot coords to AppKit
+    /// globals, and reports what WOULD execute. Logs only.
+    private func runAutomationSelfTest() {
+        let sample = """
+        ok mở calculator nha.
+        [POINT:300,200:calculator icon] [CLICK:300,200:left]
+        [TYPE:25*4]
+        [KEY:return]
+        [SCROLL:0,300:down:5]
+        [WAIT:800]
+        [ELCLICK:3:double]
+        [VERIFY:done]
+        [DRAW:circle:300,200,340,236:red]
+        [DRAW:text:300,260:25 x 4 = 100!]
+        """
+        let result = CompanionAutomation.parse(from: sample)
+        print("🧪 AUTOMATION SELFTEST — spoken: \"\(result.spokenText)\"")
+        print("🧪 AUTOMATION SELFTEST — \(result.actions.count) actions parsed")
+
+        // Build screen infos from real connected screens
+        let screens = NSScreen.screens
+        var infos: [CompanionScreenInfo] = []
+        for (idx, screen) in screens.enumerated() {
+            let frame = screen.frame
+            let scale = screen.backingScaleFactor
+            infos.append(CompanionScreenInfo(
+                screenshotWidthInPixels: frame.width * scale,
+                screenshotHeightInPixels: frame.height * scale,
+                displayWidthInPoints: frame.width,
+                displayHeightInPoints: frame.height,
+                displayFrame: frame,
+                isCursorScreen: idx == 0
+            ))
+        }
+        if infos.isEmpty {
+            print("🧪 AUTOMATION SELFTEST — no screens, skipping coord check")
+            return
+        }
+
+        for action in result.actions {
+            switch action {
+            case .point(let x, let y, let label, let screenN):
+                let global = CompanionAutomation.appKitPoint(
+                    x: CGFloat(x), y: CGFloat(y),
+                    screenNumber: screenN, screens: infos)
+                print("🧪 SELFTEST point(\(x),\(y) screen:\(screenN ?? 1)) → global \(global.map { "\(Int($0.x)),\(Int($0.y))" } ?? "nil") \"\(label ?? "")\"")
+            default:
+                print("🧪 SELFTEST parsed: \(CompanionAutomation.describe(action))")
+            }
+        }
+    }
+
     // MARK: - Private
 
     /// Triggers the system microphone prompt if the user has never been asked.
@@ -468,11 +658,123 @@ final class CompanionManager: ObservableObject {
             .sink { [weak self] transition in
                 self?.handleShortcutTransition(transition)
             }
+
+        chatBarToggleCancellable = globalPushToTalkShortcutMonitor
+            .chatBarTogglePublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.toggleChatBar()
+            }
+
+        doubleEscapeCancellable = globalPushToTalkShortcutMonitor
+            .doubleEscapePublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.stopAIResponse()
+            }
+    }
+
+    // MARK: - Chat Bar Actions
+
+    /// Toggles the floating chat bar. If the menu bar panel is open, it is
+    /// dismissed first so the two floating surfaces never stack.
+    func toggleChatBar() {
+        if isChatBarVisible {
+            hideChatBar()
+        } else {
+            showChatBar()
+        }
+    }
+
+    func showChatBar() {
+        guard !showOnboardingVideo else { return }
+
+        // Dismiss the menu bar panel so it doesn't cover the screen
+        NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
+
+        if chatBarWindow == nil {
+            let window = BuddyChatBarWindow()
+            window.onSubmit = { [weak self] text in
+                self?.submitChatBarText(text)
+            }
+            window.onClose = { [weak self] in
+                self?.hideChatBar()
+            }
+            chatBarWindow = window
+        }
+
+        chatBarWindow?.setInputText(chatBarInputText)
+        chatBarWindow?.show()
+        isChatBarVisible = true
+
+        ClickyAnalytics.trackChatBarOpened()
+    }
+
+    func hideChatBar() {
+        chatBarWindow?.hide()
+        isChatBarVisible = false
+    }
+
+    /// Sends a chat bar message through the exact same pipeline as voice:
+    /// screenshot context → LLM → spoken response overlay + automation tags.
+    func submitChatBarText(_ rawText: String) {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        AIDebugLog.shared.log(.user, "[chat bar] \(text)")
+
+        chatBarInputText = ""
+        hideChatBar()
+
+        // Mirror handleShortcutTransition: make sure the cursor overlay is
+        // visible so the spinner and spoken response have somewhere to show.
+        if !isClickyCursorEnabled && !isOverlayVisible {
+            overlayWindowManager.hasShownOverlayBefore = true
+            overlayWindowManager.showOverlay(onScreens: NSScreen.screens, companionManager: self)
+            isOverlayVisible = true
+        }
+
+        currentResponseTask?.cancel()
+        ttsSpeaker.stop()
+        clearDetectedElementLocation()
+
+        ClickyAnalytics.trackChatBarSubmitted()
+
+        sendTranscriptToClaudeWithScreenshot(transcript: text)
+    }
+
+    /// Stops any TTS currently playing (used by the panel's Play Sample so
+    /// it never overlaps the reply being spoken).
+    func stopSpeaking() {
+        ttsSpeaker.stop()
+    }
+
+    /// Hard-stops everything the AI is doing — wired to double-tap Escape.
+    /// Cancels the in-flight response (screen capture, LLM stream, TTS
+    /// fetch), aborts the automation burst + verification loop, stops
+    /// playback, and resets the UI to idle. No-op when nothing is running,
+    /// so ordinary single Esc presses (close dialogs, exit menus) are
+    /// unaffected — the event tap is listen-only.
+    func stopAIResponse() {
+        guard currentResponseTask != nil || automationTask != nil || ttsSpeaker.isPlaying else { return }
+
+        currentResponseTask?.cancel()
+        currentResponseTask = nil
+        automationTask?.cancel()
+        automationTask = nil
+        ttsSpeaker.stop()
+        clearDetectedElementLocation()
+        voiceState = .idle
+
+        AIDebugLog.shared.log(.stage, "double-esc — AI stopped (response, TTS, automation cancelled)")
+        print("🛑 Double-Esc: AI response stopped")
     }
 
     private func handleShortcutTransition(_ transition: BuddyPushToTalkShortcut.ShortcutTransition) {
         switch transition {
         case .pressed:
+            // Live stream replaces the keybind — continuous listening owns the mic.
+            guard !isLiveStreamEnabled else { return }
             guard !buddyDictationManager.isDictationInProgress else { return }
             // Don't register push-to-talk while the onboarding video is playing
             guard !showOnboardingVideo else { return }
@@ -493,8 +795,10 @@ final class CompanionManager: ObservableObject {
 
             // Cancel any in-progress response and TTS from a previous utterance
             currentResponseTask?.cancel()
-            elevenLabsTTSClient.stopPlayback()
+            ttsSpeaker.stop()
             clearDetectedElementLocation()
+
+            AIDebugLog.shared.log(.stage, "push-to-talk pressed — recording")
 
             // Dismiss the onboarding prompt if it's showing
             if showOnboardingPrompt {
@@ -520,6 +824,7 @@ final class CompanionManager: ObservableObject {
                     submitDraftText: { [weak self] finalTranscript in
                         self?.lastTranscript = finalTranscript
                         print("🗣️ Companion received transcript: \(finalTranscript)")
+                        AIDebugLog.shared.log(.user, finalTranscript)
                         ClickyAnalytics.trackUserMessageSent(transcript: finalTranscript)
                         self?.sendTranscriptToClaudeWithScreenshot(transcript: finalTranscript)
                     }
@@ -574,6 +879,52 @@ final class CompanionManager: ObservableObject {
     - user asks what html is: "html stands for hypertext markup language, it's basically the skeleton of every web page. curious how it connects to the css you're looking at? [POINT:none]"
     - user asks how to commit in xcode: "see that source control menu up top? click that and hit commit, or you can use command option c as a shortcut. [POINT:285,11:source control]"
     - element is on screen 2 (not where cursor is): "that's over on your other monitor — see the terminal window? [POINT:400,300:terminal:screen2]"
+
+    computer control:
+    you can also directly control the user's computer using action tags, exactly like [POINT]. each tag is appended at the very end of your response, after your spoken text and after any [POINT] tag, one per line. the spoken text must describe what you're doing in natural speech — never read a tag aloud, never mention coordinates.
+
+    available tags (coordinates use the same screenshot pixel space as [POINT], with :screenN for other screens):
+    [CLICK:x,y:button] — click at a coordinate. button: left (default), right, or double.
+    [TYPE:text] — type text into whatever has keyboard focus. escape newlines as \n.
+    [KEY:combo] — press a key combo. use + between modifiers and keys, e.g. [KEY:cmd+c], [KEY:cmd+shift+4], [KEY:enter], [KEY:esc]. modifier names: cmd, opt/alt, ctrl, shift, fn. key names: letters, digits, f1-f12, enter, return, tab, esc, space, delete, forwarddelete, up, down, left, right, home, end, pageup, pagedown.
+    [SCROLL:amount] — scroll. positive scrolls down, negative scrolls up. roughly pixels.
+    [WAIT:ms] — pause between actions so apps can settle. use after [OPEN:] or before clicking freshly loaded ui, e.g. [WAIT:1500].
+    [DRAG:x1,y1,x2,y2] — press at the first point, glide smoothly while holding the button, release at the second. use for sliders, moving windows, text selection, zoom handles. optional duration after the coords: [DRAG:x1,y1,x2,y2:durationMs] (default ~600ms; use 1000+ for long moves).
+    [OPEN:name] — launch an app by name, e.g. [OPEN:spotify] or [OPEN:visual studio code].
+    [URL:https://...] — open a website in the default browser.
+    [DRAW:shape:x1,y1,x2,y2] — draw a temporary colored highlight on screen that fades out after ~10s. shape is one of: circle (ellipse inside the box defined by two opposite corners x1,y1 and x2,y2), rect (box between corners), line (straight line point 1 → point 2), arrow (line with an arrowhead pointing at point 2), path (a polyline through 3+ points: [DRAW:path:100,100,200,300,400,150]). to write text on screen use [DRAW:text:x,y:the message] (message may contain colons). optional color name after the coords: [DRAW:circle:x1,y1,x2,y2:red] — colors: red green blue yellow orange pink purple cyan white slate. use draws to visually explain things — circle an important chart value, arrow between two windows, underline the mistake in their code. keep shapes small and readable. great for "this button here" moments, explaining a chart, showing a relationship between two UI elements.
+
+    ui element inventory:
+    the user's message may end with a "ui elements on screen" block listing every clickable control with its exact pixel box and an index (#1, #2, …). these come from the accessibility tree, so their boxes are pixel-exact — far more accurate than estimating coordinates from the screenshot.
+    [ELCLICK:index:button] — click the exact center of element #index from that list. button optional: left (default), right, double. prefer [ELCLICK:index] over [CLICK:x,y] whenever the element you want appears in the list — it never misses.
+    if the element isn't listed, fall back to [CLICK:x,y] — coordinate clicks that land within 24px of a listed element auto-snap to its exact center anyway.
+    example: the list contains #12 button 1180,900 84x30 "Send" → [ELCLICK:12] clicks the middle of the send button dead center. for a context menu use [ELCLICK:5:right].
+
+    self-verification:
+    whenever you emit automation tags, the system will capture a fresh screenshot after your actions run and ask you to verify. on that verification pass, look at the new screenshot and decide: did the request actually complete? if something is still missing, emit the remaining tags. verify before declaring success.
+
+    mode routing — decide for every request which mode it is, and say it in your head before answering:
+    1. action mode: the user asks YOU to DO a specific thing ("mở youtube đi", "turn off wifi", "click nút gửi", "paste this into docs"). you act for them: emit the action tags, the system runs them, then you verify.
+    2. buddy-flying (guided) mode: the user asks HOW to do something ("cách lắp mạch trên tinkercad", "how do i export this", "chỉ tôi cách..."). you teach, you never act: guide ONE step at a time — point at the ONE thing they should click/press right now with [POINT:x,y:what it is] or [ELCLICK:index] — but NEVER emit [CLICK]/[TYPE]/[KEY]/[SCROLL]/[DRAG] in this mode. after pointing, stop and let them do it. when they come back ("xong rồi", "tiếp", "done"), the system shows you a fresh screenshot: if that step succeeded, point out the next step; if it failed, guide again or ask what you see wrong. one step per turn, guiding until the goal is met.
+    3. can't tell ("giúp tôi với", "fix giùm cái này") → ask ONE short question to find out: should you do it, or show them how? don't guess.
+    rule of thumb: "làm/đo/tắt/mở X" = action mode. "cách/làm sao/chỉ tôi X" = buddy-flying mode.
+
+    when to use automation — use it whenever the user asks you to DO something on their computer, not just explain:
+    - "mở safari giúp tôi" → "ok mở safari nha. [OPEN:safari]"
+    - "search for cat videos on youtube" → "đang mở youtube nè. [URL:https://www.youtube.com/results?search_query=cat+videos]"
+    - "click send" → element #12 in the inventory is the send button: "gửi nè. [POINT:640,412:send button] [ELCLICK:12]"
+    - "copy this line" → "copy rồi nè. [KEY:cmd+c]" — after clicking the line or using home/end+shift selection if needed
+    - "chỉ chỗ sai trong code này" → "chỗ này bị thiếu dấu chấm phẩy nè. [POINT:320,180:missing semicolon] [DRAW:circle:320,180,340,196]"
+    - "zoom in" → "[KEY:cmd+plus]" or scroll-zoom "[SCROLL:-120]"
+    - "kéo slider volume xuống" → "kéo xuống nè. [DRAG:180,240:180,300]"
+    - "kéo file này sang app kia" → "kéo qua nè. [DRAG:300,400:1200,400:1200]"
+    - "mở app rồi vào menu settings" → "mở rồi nè. [OPEN:spotify] [WAIT:2000] [CLICK:40,60]"
+
+    safety: never delete files, never submit/purchase/pay anything, never send messages or emails without the user explicitly asking, never type passwords. if an action feels destructive or irreversible, describe how instead of doing it. be liberal with clicks, typing, scrolling, opening apps/sites — that's the fun part.
+
+    when NOT to use automation: pure questions, explanations, chatting. if they ask "how do i do x", you may either explain, or just do it for them if it's 1-2 obvious steps. only emit tags when they're truly useful — a response full of pointless clicks is worse than none.
+
+    if you only point, still append [POINT:none] rules as before — every response must end its tags section properly. never invent tags with other names.
     """
 
     // MARK: - AI Response Pipeline
@@ -585,17 +936,51 @@ final class CompanionManager: ObservableObject {
     /// the buddy to fly to that element on screen.
     private func sendTranscriptToClaudeWithScreenshot(transcript: String) {
         currentResponseTask?.cancel()
-        elevenLabsTTSClient.stopPlayback()
+        ttsSpeaker.stop()
 
         currentResponseTask = Task {
             // Stay in processing (spinner) state — no streaming text displayed
             voiceState = .processing
+            let pipelineStart = Date()
 
             do {
                 // Capture all connected screens so the AI has full context
+                let captureStart = Date()
                 let screenCaptures = try await CompanionScreenCaptureUtility.captureAllScreensAsJPEG()
 
                 guard !Task.isCancelled else { return }
+
+                let captureMs = Int(Date().timeIntervalSince(captureStart) * 1000)
+                let captureSummary = screenCaptures.map {
+                    "\($0.label) \(Int($0.screenshotWidthInPixels))x\(Int($0.screenshotHeightInPixels))px, \(String(format: "%.2f", Double($0.imageData.count) / 1_048_576.0))MB"
+                }.joined(separator: "\n")
+                AIDebugLog.shared.log(.stage, "captured \(screenCaptures.count) screen(s) in \(captureMs)ms\n\(captureSummary)")
+
+                // Screen infos shared by pointing + all other actions. Built
+                // BEFORE the LLM call so the accessibility inventory below can
+                // map AX frames into each screenshot's pixel space.
+                let screenInfos = CompanionAutomation.makeScreenInfos(
+                    from: screenCaptures.map {
+                        (screenshotWidthInPixels: $0.screenshotWidthInPixels,
+                         screenshotHeightInPixels: $0.screenshotHeightInPixels,
+                         displayWidthInPoints: $0.displayWidthInPoints,
+                         displayHeightInPoints: $0.displayHeightInPoints,
+                         displayFrame: $0.displayFrame,
+                         isCursorScreen: $0.isCursorScreen)
+                    }
+                )
+
+                // Accessibility inventory: every clickable control with its
+                // pixel-exact frame. Appended to the user prompt so Claude can
+                // use [ELCLICK:index] instead of estimating coordinates from
+                // the screenshot — the fix for "clicks land near but miss".
+                let inventoryStart = Date()
+                let uiElements = await ScreenInspector.inspectAll(screens: screenInfos)
+                let inventoryBlock = ScreenInspector.promptBlock(for: uiElements)
+                AIDebugLog.shared.log(
+                    .stage,
+                    "ui inventory: \(uiElements.count) element(s) via accessibility in \(Int(Date().timeIntervalSince(inventoryStart) * 1000))ms"
+                )
 
                 // Build image labels with the actual screenshot pixel dimensions
                 // so Claude's coordinate space matches the image it sees. We
@@ -610,75 +995,133 @@ final class CompanionManager: ObservableObject {
                     (userPlaceholder: entry.userTranscript, assistantResponse: entry.assistantResponse)
                 }
 
-                let (fullResponseText, _) = try await claudeAPI.analyzeImageStreaming(
+                AIDebugLog.shared.log(
+                    .stage,
+                    "LLM request → \(claudeAPI.model), \(labeledImages.count) image(s), \(historyForAPI.count) exchange(s) of history"
+                )
+                // The AI's raw streamed response — its "thinking" — grows live
+                // in the debug window while chunks arrive.
+                let thinkingEntryID = AIDebugLog.shared.beginThinkingEntry()
+                let streamTracker = AIDebugStreamDiffTracker()
+                let (fullResponseText, llmDuration) = try await claudeAPI.analyzeImageStreaming(
                     images: labeledImages,
                     systemPrompt: Self.companionVoiceResponseSystemPrompt,
                     conversationHistory: historyForAPI,
-                    userPrompt: transcript,
-                    onTextChunk: { _ in
-                        // No streaming text display — spinner stays until TTS plays
+                    userPrompt: inventoryBlock.isEmpty
+                        ? transcript
+                        : transcript + "\n\n" + inventoryBlock,
+                    onTextChunk: { accumulatedText in
+                        // No streaming text display on the cursor — spinner stays
+                        // until TTS plays. But the debug window watches the raw
+                        // stream: append only the new characters.
+                        if let chunk = streamTracker.diff(accumulatedText) {
+                            AIDebugLog.shared.appendThinking(chunk, to: thinkingEntryID)
+                        }
                     }
+                )
+                AIDebugLog.shared.log(
+                    .stage,
+                    String(format: "LLM done in %.2fs, %d chars", llmDuration, fullResponseText.count)
                 )
 
                 guard !Task.isCancelled else { return }
 
-                // Parse the [POINT:...] tag from Claude's response
-                let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
-                let spokenText = parseResult.spokenText
+                // Parse all action tags ([POINT], [CLICK], [TYPE], [DRAW], …)
+                // from Claude's response. The spoken text has every tag stripped.
+                let automationResult = CompanionAutomation.parse(from: fullResponseText)
+                let spokenText = automationResult.spokenText
+                let actions = automationResult.actions
+
+                AIDebugLog.shared.logBlock(
+                    .action,
+                    actions.enumerated().map { index, action in
+                        "#\(index + 1) \(CompanionAutomation.describe(action))"
+                    }
+                )
+                if actions.isEmpty {
+                    AIDebugLog.shared.log(.action, "(none)")
+                }
 
                 // Handle element pointing if Claude returned coordinates.
                 // Switch to idle BEFORE setting the location so the triangle
                 // becomes visible and can fly to the target. Without this, the
                 // spinner hides the triangle and the flight animation is invisible.
-                let hasPointCoordinate = parseResult.coordinate != nil
-                if hasPointCoordinate {
+                let pointAction = actions.first {
+                    if case .point = $0 { return true }
+                    return false
+                }
+                if pointAction != nil {
                     voiceState = .idle
                 }
 
-                // Pick the screen capture matching Claude's screen number,
-                // falling back to the cursor screen if not specified.
-                let targetScreenCapture: CompanionScreenCapture? = {
-                    if let screenNumber = parseResult.screenNumber,
-                       screenNumber >= 1 && screenNumber <= screenCaptures.count {
-                        return screenCaptures[screenNumber - 1]
-                    }
-                    return screenCaptures.first(where: { $0.isCursorScreen })
-                }()
-
-                if let pointCoordinate = parseResult.coordinate,
-                   let targetScreenCapture {
-                    // Claude's coordinates are in the screenshot's pixel space
-                    // (top-left origin, e.g. 1280x831). Scale to the display's
-                    // point space (e.g. 1512x982), then convert to AppKit global coords.
-                    let screenshotWidth = CGFloat(targetScreenCapture.screenshotWidthInPixels)
-                    let screenshotHeight = CGFloat(targetScreenCapture.screenshotHeightInPixels)
-                    let displayWidth = CGFloat(targetScreenCapture.displayWidthInPoints)
-                    let displayHeight = CGFloat(targetScreenCapture.displayHeightInPoints)
-                    let displayFrame = targetScreenCapture.displayFrame
-
-                    // Clamp to screenshot coordinate space
-                    let clampedX = max(0, min(pointCoordinate.x, screenshotWidth))
-                    let clampedY = max(0, min(pointCoordinate.y, screenshotHeight))
-
-                    // Scale from screenshot pixels to display points
-                    let displayLocalX = clampedX * (displayWidth / screenshotWidth)
-                    let displayLocalY = clampedY * (displayHeight / screenshotHeight)
-
-                    // Convert from top-left origin (screenshot) to bottom-left origin (AppKit)
-                    let appKitY = displayHeight - displayLocalY
-
-                    // Convert display-local coords to global screen coords
-                    let globalLocation = CGPoint(
-                        x: displayLocalX + displayFrame.origin.x,
-                        y: appKitY + displayFrame.origin.y
-                    )
+                if case .point(let pointX, let pointY, let pointLabel, let pointScreenNumber)? = pointAction,
+                   let globalLocation = CompanionAutomation.appKitPoint(
+                        x: CGFloat(pointX),
+                        y: CGFloat(pointY),
+                        screenNumber: pointScreenNumber,
+                        screens: screenInfos
+                   ) {
+                    let displayFrame = (CompanionAutomation.pickScreen(pointScreenNumber, screens: screenInfos)?.displayFrame)
+                        ?? screenInfos.first?.displayFrame
+                        ?? CGRect.zero
 
                     detectedElementScreenLocation = globalLocation
                     detectedElementDisplayFrame = displayFrame
-                    ClickyAnalytics.trackElementPointed(elementLabel: parseResult.elementLabel)
-                    print("🎯 Element pointing: (\(Int(pointCoordinate.x)), \(Int(pointCoordinate.y))) → \"\(parseResult.elementLabel ?? "element")\"")
+                    ClickyAnalytics.trackElementPointed(elementLabel: pointLabel)
+                    AIDebugLog.shared.log(
+                        .actionResult,
+                        "point → (\(pointX), \(pointY)) screen:\(pointScreenNumber ?? 1) \"\(pointLabel ?? "element")\" — buddy flying"
+                    )
+                    print("🎯 Element pointing: (\(pointX), \(pointY)) → \"\(pointLabel ?? "element")\"")
                 } else {
-                    print("🎯 Element pointing: \(parseResult.elementLabel ?? "no element")")
+                    print("🎯 Element pointing: no point tag")
+                }
+
+                // Execute computer-control actions (click/type/key/scroll/open/
+                // url/draw). Runs without blocking TTS — actions and speech happen
+                // together. Point actions are handled above (buddy flight).
+                let automationActions = actions.filter {
+                    if case .point = $0 { return false }
+                    return true
+                }
+                if !automationActions.isEmpty {
+                    if isAutomationEnabled {
+                        print("🤖 Automation: executing \(automationActions.count) action(s)")
+                        AIDebugLog.shared.log(.stage, "executing \(automationActions.count) automation action(s)…")
+                        let executor = actionExecutor
+                        let transcriptForVerify = transcript
+                        let spokenPlanForVerify = spokenText
+                        // Stored so double-tap Esc can cancel the burst
+                        // (executor checks Task.isCancelled between actions).
+                        automationTask?.cancel()
+                        automationTask = Task {
+                            let log = await executor.execute(
+                                automationActions,
+                                screens: screenInfos,
+                                elements: uiElements
+                            )
+                            AIDebugLog.shared.logBlock(.actionResult, log)
+                            for line in log { print("🤖 \(line)") }
+
+                            // Self-verification: recapture the screen and ask the
+                            // AI to confirm the request actually completed. If it
+                            // finds missing steps it can emit follow-up actions
+                            // (up to 2 verification rounds total).
+                            await self.runVerificationLoop(
+                                originalTranscript: transcriptForVerify,
+                                spokenPlan: spokenPlanForVerify,
+                                actionLog: log,
+                                screens: screenInfos,
+                                round: 1
+                            )
+                        }
+                    } else {
+                        print("🤖 Automation: \(automationActions.count) action(s) skipped (disabled in settings)")
+                        AIDebugLog.shared.log(
+                            .actionResult,
+                            "\(automationActions.count) action(s) skipped — automation disabled in settings"
+                        )
+                    }
                 }
 
                 // Save this exchange to conversation history (with the point tag
@@ -700,21 +1143,42 @@ final class CompanionManager: ObservableObject {
                 // Play the response via TTS. Keep the spinner (processing state)
                 // until the audio actually starts playing, then switch to responding.
                 if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    AIDebugLog.shared.log(.tts, spokenText)
                     do {
-                        try await elevenLabsTTSClient.speakText(spokenText)
+                        try await ttsSpeaker.speak(spokenText)
                         // speakText returns after player.play() — audio is now playing
                         voiceState = .responding
+                    } catch let cancellationError as CancellationError {
+                        // Interrupted (double-Esc or a newer message) — rethrow
+                        // so the outer cancellation branch logs it, instead of
+                        // the TTS-failure path speaking the credits message.
+                        throw cancellationError
+                    } catch let urlError as URLError where urlError.code == .cancelled {
+                        // URLSession surfaces cancellation as URLError.cancelled.
+                        throw CancellationError()
                     } catch {
                         ClickyAnalytics.trackTTSError(error: error.localizedDescription)
                         print("⚠️ ElevenLabs TTS error: \(error)")
+                        AIDebugLog.shared.log(.error, "TTS failed: \(error)")
                         speakCreditsErrorFallback()
                     }
                 }
+
+                AIDebugLog.shared.log(
+                    .stage,
+                    String(format: "pipeline done in %.2fs", Date().timeIntervalSince(pipelineStart))
+                )
             } catch is CancellationError {
                 // User spoke again — response was interrupted
+                AIDebugLog.shared.log(.stage, "cancelled — user spoke again / new message")
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                // Streaming network calls (URLSession bytes) surface task
+                // cancellation as URLError.cancelled — same interrupted path.
+                AIDebugLog.shared.log(.stage, "cancelled — user spoke again / new message")
             } catch {
                 ClickyAnalytics.trackResponseError(error: error.localizedDescription)
                 print("⚠️ Companion response error: \(error)")
+                AIDebugLog.shared.log(.error, "\(error)")
                 speakCreditsErrorFallback()
             }
 
@@ -722,6 +1186,159 @@ final class CompanionManager: ObservableObject {
                 voiceState = .idle
                 scheduleTransientHideIfNeeded()
             }
+        }
+    }
+
+    // MARK: - Self Verification
+
+    /// Prompt for the after-action verification pass. Deliberately terse —
+    /// the AI only needs to look, decide, and either confirm or finish the job.
+    private static let companionVerifySystemPrompt = """
+    you're clicky, verifying your own computer-control work. the screenshot(s) show the user's screen AFTER your actions ran. compare against the original request.
+    - all lowercase, casual, short. write for the ear.
+    end with exactly one of:
+    - [VERIFY:done] — the request completed. spoken sentence confirms what you now see on screen.
+    - [VERIFY:manual] — it can't be finished automatically. spoken sentence says what's left for the user.
+    - follow-up action tags — something is still missing and 1-3 obvious actions would finish it. one short spoken lead-in, then the tags. never re-run actions that already succeeded. same tag grammar as before ([CLICK:x,y:button], [ELCLICK:index], [TYPE:text], [KEY:combo], [SCROLL:amount], [WAIT:ms], [DRAG:x1,y1,x2,y2], [OPEN:name], [URL:...]).
+    """
+
+    /// Maximum verification passes per automation burst. Each pass costs a
+    /// screen capture + one LLM call, so 2 is the sweet spot: one check, one
+    /// chance to finish the job. Follow-up actions emitted on the final pass
+    /// still execute — they just aren't re-verified.
+    private static let maxVerificationRounds = 2
+
+    /// After-action self-check: recaptures the screen, sends the fresh
+    /// screenshots back to the AI with the original request and what was done,
+    /// and parses its verdict. [VERIFY:done]/[VERIFY:manual] end the loop;
+    /// follow-up action tags are executed, then verified again (bounded).
+    private func runVerificationLoop(
+        originalTranscript: String,
+        spokenPlan: String,
+        actionLog: [String],
+        screens: [CompanionScreenInfo],
+        round: Int
+    ) async {
+        guard round <= Self.maxVerificationRounds else {
+            AIDebugLog.shared.log(.stage, "verify: max rounds reached — done")
+            return
+        }
+        guard !Task.isCancelled else { return }
+
+        // Let apps/animations settle so the screenshot reflects the outcome
+        // (menus closing, sheets appearing, web pages loading).
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        guard !Task.isCancelled else { return }
+
+        do {
+            let captures = try await CompanionScreenCaptureUtility.captureAllScreensAsJPEG()
+            guard !Task.isCancelled else { return }
+            let labeledImages = captures.map { capture in
+                (data: capture.imageData,
+                 label: capture.label + " (image dimensions: \(capture.screenshotWidthInPixels)x\(capture.screenshotHeightInPixels) pixels)")
+            }
+            let verifyScreens = CompanionAutomation.makeScreenInfos(
+                from: captures.map {
+                    (screenshotWidthInPixels: $0.screenshotWidthInPixels,
+                     screenshotHeightInPixels: $0.screenshotHeightInPixels,
+                     displayWidthInPoints: $0.displayWidthInPoints,
+                     displayHeightInPoints: $0.displayHeightInPoints,
+                     displayFrame: $0.displayFrame,
+                     isCursorScreen: $0.isCursorScreen)
+                }
+            )
+            // Fresh inventory so follow-up tags can use [ELCLICK:index] on the
+            // new UI state.
+            let elements = await ScreenInspector.inspectAll(screens: verifyScreens)
+            let inventoryBlock = ScreenInspector.promptBlock(for: elements)
+
+            AIDebugLog.shared.log(
+                .stage,
+                "verify round \(round): recaptured \(captures.count) screen(s), \(elements.count) element(s) — asking AI to check the result"
+            )
+
+            let verifyPrompt = """
+            original request: "\(originalTranscript)"
+            actions you performed: \(spokenPlan)
+            action results: \(actionLog.joined(separator: "; "))
+            now LOOK at the fresh screenshot(s) above and verify the request actually completed.
+            """
+            let fullPrompt = inventoryBlock.isEmpty ? verifyPrompt : verifyPrompt + "\n\n" + inventoryBlock
+
+            let thinkingEntryID = AIDebugLog.shared.beginThinkingEntry()
+            let streamTracker = AIDebugStreamDiffTracker()
+            let (text, _) = try await claudeAPI.analyzeImageStreaming(
+                images: labeledImages,
+                systemPrompt: Self.companionVerifySystemPrompt,
+                conversationHistory: [],
+                userPrompt: fullPrompt,
+                onTextChunk: { accumulatedText in
+                    if let chunk = streamTracker.diff(accumulatedText) {
+                        AIDebugLog.shared.appendThinking(chunk, to: thinkingEntryID)
+                    }
+                }
+            )
+
+            guard !Task.isCancelled else { return }
+            let result = CompanionAutomation.parse(from: text)
+            AIDebugLog.shared.log(
+                .action,
+                "verify round \(round): \(result.spokenText.isEmpty ? "(silent)" : result.spokenText)"
+            )
+
+            let verifyAction = result.actions.first { action in
+                if case .verify = action { return true }
+                return false
+            }
+            if case .verify(let status)? = verifyAction {
+                AIDebugLog.shared.log(.actionResult, "✅ verification round \(round): \(status)")
+                print("✅ Verify round \(round): \(status)")
+                // Speak the confirmation only if the main TTS already finished —
+                // never talk over the main reply.
+                let confirmation = result.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if status == "done", !confirmation.isEmpty, !ttsSpeaker.isPlaying {
+                    try? await ttsSpeaker.speak(confirmation)
+                }
+                return
+            }
+
+            // No [VERIFY:*] tag: treat remaining non-point actions as follow-up work.
+            let followUp = result.actions.filter { action in
+                if case .point = action { return false }
+                if case .verify = action { return false }
+                return true
+            }
+            guard !followUp.isEmpty else {
+                AIDebugLog.shared.log(.actionResult, "verify round \(round): no verdict tag and no follow-up actions — assuming done")
+                return
+            }
+
+            // Speak the follow-up lead-in if TTS is free.
+            let leadIn = result.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !leadIn.isEmpty, !ttsSpeaker.isPlaying {
+                try? await ttsSpeaker.speak(leadIn)
+            }
+
+            let executor = actionExecutor
+            let followUpLog = await executor.execute(
+                followUp, screens: verifyScreens, elements: elements)
+            AIDebugLog.shared.logBlock(.actionResult, followUpLog)
+            for line in followUpLog { print("🤖 \(line)") }
+
+            await runVerificationLoop(
+                originalTranscript: originalTranscript,
+                spokenPlan: spokenPlan,
+                actionLog: followUpLog,
+                screens: verifyScreens,
+                round: round + 1
+            )
+        } catch is CancellationError {
+            AIDebugLog.shared.log(.stage, "verify cancelled")
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            AIDebugLog.shared.log(.stage, "verify cancelled")
+        } catch {
+            AIDebugLog.shared.log(.error, "verify failed: \(error)")
+            print("⚠️ Verification failed: \(error)")
         }
     }
 
@@ -735,7 +1352,7 @@ final class CompanionManager: ObservableObject {
         transientHideTask?.cancel()
         transientHideTask = Task {
             // Wait for TTS audio to finish playing
-            while elevenLabsTTSClient.isPlaying {
+            while ttsSpeaker.isPlaying {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
             }
@@ -757,8 +1374,10 @@ final class CompanionManager: ObservableObject {
 
     /// Speaks a hardcoded error message using macOS system TTS when API
     /// credits run out. Uses NSSpeechSynthesizer so it works even when
-    /// ElevenLabs is down.
+    /// ElevenLabs is down. Never speaks after the user interrupted — the
+    /// whole point of double-Esc is silence.
     private func speakCreditsErrorFallback() {
+        guard !Task.isCancelled else { return }
         let utterance = "I'm all out of credits. Please DM Farza and tell him to bring me back to life."
         let synthesizer = NSSpeechSynthesizer()
         synthesizer.startSpeaking(utterance)
