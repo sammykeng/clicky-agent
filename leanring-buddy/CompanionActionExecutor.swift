@@ -57,6 +57,12 @@ final class CompanionActionExecutor {
         case .point:
             return "point: handled by companion (buddy flight)"
 
+        case .elementPoint:
+            return "elpoint: handled by companion (buddy flight)"
+
+        case .guide(let status):
+            return "guide: \(status) (no-op)"
+
         case .move(let x, let y, let screenNumber):
             guard let cg = CompanionAutomation.cgPoint(x: CGFloat(x), y: CGFloat(y), screenNumber: screenNumber, screens: screens) else {
                 return "move: no screen for coordinates"
@@ -73,6 +79,14 @@ final class CompanionActionExecutor {
             let target: CGPoint
             let note: String
             if let snap = snapToElement(near: cg) {
+                // Same hit-test guard as elclick: the snapped inventory
+                // element's window may be buried under another app's window
+                // by now — the click would hit whatever is stacked on top.
+                if let targetPid = snap.element.ax?.pid,
+                   let hitPid = await ScreenInspector.hitTestPid(at: snap.center), hitPid != targetPid {
+                    let hitApp = NSRunningApplication(processIdentifier: hitPid)?.localizedName ?? "pid \(hitPid)"
+                    return "click: snapped target '\(elementName(snap.element))' is behind another window (\(hitApp) is on top) — skipped"
+                }
                 target = snap.center
                 note = String(format: " → snapped to el#%d %@ (was %.0fpt off)", snap.element.index, elementName(snap.element), snap.offset)
                 drawElementHighlight(snap.element, ttl: 2.0, screens: screens)
@@ -88,14 +102,43 @@ final class CompanionActionExecutor {
             guard index >= 1, index <= uiElements.count else {
                 return "elclick: #\(index) out of range (inventory has \(uiElements.count) element(s))"
             }
-            let element = uiElements[index - 1]
+            // Reveal first (auto scroll-into-view for off-screen / clipped
+            // targets), THEN re-read the frame from AX right before the
+            // click. Refreshing before scrolling would click the stale frame.
+            let revealOutcome = await ScreenElementRevealer.reveal(uiElements[index - 1])
+            // Safety: when the reveal failed the fresh frame still points
+            // BELOW the window — clicking it would hit whatever app/window
+            // happens to sit under that dead coordinate. Skip instead and
+            // let the model scroll manually ([SCROLL]) then retry.
+            guard revealOutcome.inView, let fresh = revealOutcome.element.ax?.freshFrame() else {
+                return "elclick: #\(index) \(elementName(uiElements[index - 1])) could not be scrolled into view — skipped (use [SCROLL] first, then retry)"
+            }
+            let element = ScreenUIElement(
+                index: revealOutcome.element.index, role: revealOutcome.element.role, label: revealOutcome.element.label,
+                value: revealOutcome.element.value, cgRect: fresh, screenshotRect: revealOutcome.element.offscreen ? nil : revealOutcome.element.screenshotRect,
+                screenNumber: revealOutcome.element.screenNumber, ax: revealOutcome.element.ax,
+                offscreen: revealOutcome.element.offscreen, revealHint: revealOutcome.element.revealHint)
             // AX frames are already in the global top-left-origin space
             // CGEvent.post uses — click the exact center, no rescaling.
             let center = CGPoint(x: element.cgRect.midX, y: element.cgRect.midY)
-            drawElementHighlight(element, ttl: 2.0, screens: screens)
+            // Hit-test guard: whatever UI actually sits under the click point
+            // must belong to the same app as the target element. When another
+            // app's window is stacked on top (the element was revealed inside
+            // its own window but that window is buried), the click would land
+            // on THAT app — skip and let the model bring the right one forward.
+            if let targetPid = element.ax?.pid,
+               let hitPid = await ScreenInspector.hitTestPid(at: center), hitPid != targetPid {
+                let targetApp = NSRunningApplication(processIdentifier: targetPid)?.localizedName ?? "pid \(targetPid)"
+                let hitApp = NSRunningApplication(processIdentifier: hitPid)?.localizedName ?? "pid \(hitPid)"
+                return "elclick: #\(index) \(elementName(uiElements[index - 1])) is behind another window (\(hitApp) is on top) — skipped (use [OPEN:\(targetApp)] first, then retry)"
+            }
+            if !revealOutcome.revealed {
+                drawElementHighlight(element, ttl: 2.0, screens: screens)
+            }
             await glideCursor(to: center)
             performClick(at: center, kind: kind)
-            return "elclick: \(kind.rawValue) #\(index) \(elementName(element)) at (\(Int(center.x)), \(Int(center.y))) — exact center"
+            let revealNote = revealOutcome.revealed ? " (auto-scrolled into view)" : ""
+            return "elclick: \(kind.rawValue) #\(index) \(elementName(element)) at (\(Int(center.x)), \(Int(center.y))) — exact center\(revealNote)"
 
         case .verify(let status):
             // No-op for the executor — the verification loop in
@@ -171,6 +214,10 @@ final class CompanionActionExecutor {
         var best: ElementSnap?
         var bestDistance = Self.snapRadiusPoints
         for element in uiElements {
+            // Off-screen elements carry stale frames (scrolled out of their
+            // window) — snapping a raw click onto one would miss. Only
+            // visible elements are snap targets.
+            guard !element.offscreen else { continue }
             let rect = element.cgRect
             guard rect.width > 0, rect.height > 0 else { continue }
             let center = CGPoint(x: rect.midX, y: rect.midY)

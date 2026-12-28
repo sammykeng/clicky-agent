@@ -1149,9 +1149,11 @@ struct CompanionPanelView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 4)
 
-            ttsEnabledRow
+            talkBackModeRow
 
-            if ttsSettings.isEnabled {
+            // Voice keeps the existing TTS controls. Text only shows replies
+            // on the buddy cursor — leave the engine/input UI untouched for Voice.
+            if ttsSettings.talkBackMode == .voice {
                 ttsEngineRow
 
                 switch ttsSettings.activeEngine {
@@ -1176,11 +1178,11 @@ struct CompanionPanelView: View {
         }
     }
 
-    /// Master switch: when off the buddy stays silent (overlay text only).
-    private var ttsEnabledRow: some View {
+    /// Talk back: Text only (bubble on buddy) | Voice (TTS, same UI as before).
+    private var talkBackModeRow: some View {
         HStack {
             HStack(spacing: 8) {
-                Image(systemName: "speaker.wave.2")
+                Image(systemName: ttsSettings.talkBackMode == .voice ? "speaker.wave.2" : "text.bubble")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(DS.Colors.textTertiary)
                     .frame(width: 16)
@@ -1192,14 +1194,17 @@ struct CompanionPanelView: View {
 
             Spacer()
 
-            Toggle("", isOn: Binding(
-                get: { ttsSettings.isEnabled },
-                set: { ttsSettings.setIsEnabled($0) }
-            ))
-            .toggleStyle(.switch)
+            Picker("", selection: Binding(
+                get: { ttsSettings.talkBackMode },
+                set: { ttsSettings.setTalkBackMode($0) }
+            )) {
+                ForEach(TalkBackMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
             .labelsHidden()
-            .tint(DS.Colors.accent)
-            .scaleEffect(0.8)
+            .frame(maxWidth: 168)
         }
         .padding(.vertical, 4)
     }

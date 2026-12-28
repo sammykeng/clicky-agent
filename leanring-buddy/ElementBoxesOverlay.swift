@@ -37,7 +37,11 @@ final class ElementBoxesOverlayController: ObservableObject {
     private var overlayWindows: [ElementBoxesOverlayWindow] = []
     private var refreshTask: Task<Void, Never>?
 
-    private static let refreshIntervalSeconds: TimeInterval = 2.0
+    /// 4s: each refresh is a full AX walk of every app; macOS throttles
+    /// accessibility clients that call too aggressively (the walk then
+    /// returns degraded trees and the overlay lies about the inventory).
+    /// 2s reliably tripped that quota with Safari/Chromium in front.
+    private static let refreshIntervalSeconds: TimeInterval = 4.0
     /// Non-private: the overlay view (same file) reads it too.
     static let boxColorHex = "#22d3ee"
     /// Index labels only fit on boxes at least this big in screenshot
@@ -98,7 +102,9 @@ final class ElementBoxesOverlayController: ObservableObject {
 
         let elements = await ScreenInspector.inspectAll(screens: screens)
         guard isEnabled, !Task.isCancelled else { return }
-        lastElementCount = elements.count
+        // Only boxes actually drawn count — off-screen inventory rows carry
+        // no screenshotRect and are skipped below.
+        lastElementCount = elements.filter { $0.screenshotRect != nil }.count
 
         // Group into window-local boxes per screen (1-based screen numbers,
         // matching the pipeline's image labels).

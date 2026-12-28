@@ -47,6 +47,14 @@ final class CompanionManager: ObservableObject {
     /// BlueCursorView uses this instead of a random pointer phrase.
     @Published var detectedElementBubbleText: String?
 
+    /// When true, the buddy stays pointing at the target (no auto fly-back)
+    /// until the guided session advances or is cancelled. Observed by OverlayWindow.
+    @Published var shouldHoldGuidedPointing: Bool = false
+
+    /// Reply text shown as a bubble next to the buddy when Talk back is Text only.
+    @Published var buddyResponseText: String = ""
+    @Published var isShowingBuddyResponseText: Bool = false
+
     // MARK: - Onboarding Video State (shared across all screen overlays)
 
     @Published var onboardingVideoPlayer: AVPlayer?
@@ -123,6 +131,25 @@ final class CompanionManager: ObservableObject {
     /// Scheduled hide for transient cursor mode — cancelled if the user
     /// speaks again before the delay elapses.
     private var transientHideTask: Task<Void, Never>?
+
+    /// Auto-hide for the Text-only response bubble on the buddy.
+    private var buddyResponseHideTask: Task<Void, Never>?
+
+    // MARK: - Guided (buddy-flying) session
+
+    /// True while a multi-step teaching session is waiting for the user to
+    /// move toward / interact with the pointed control before the next step.
+    private var isGuidedSessionActive = false
+    /// The user's original how-to goal, kept so follow-up steps stay on mission.
+    private var guidedSessionGoal: String?
+    /// AppKit global location the buddy is currently pointing at (for proximity).
+    private var guidedWaitTargetLocation: CGPoint?
+    /// Polls mouse proximity / nearby clicks without burning LLM tokens.
+    private var guidedProximityTimer: Timer?
+    /// Prevents double-firing an advance from the same point target.
+    private var guidedAdvanceInFlight = false
+    /// Radius (display points) around the pointed target that counts as "user arrived".
+    private static let guidedProximityRadiusPoints: CGFloat = 72
 
     /// True when all three required permissions (accessibility, screen recording,
     /// microphone) are granted. Used by the panel to show a single "all good" state.
@@ -223,23 +250,37 @@ final class CompanionManager: ObservableObject {
         Task { @MainActor in
             await buddyDictationManager.startLiveStream(
                 isSuppressed: { [weak self] in
-                    // While the buddy speaks, don't listen — it would hear
-                    // and transcribe its own voice.
-                    self?.ttsSpeaker.isPlaying ?? false
+                    // While the buddy speaks / acts, don't queue a new command
+                    // from its own voice — stop phrases still interrupt via
+                    // onStopCommand (checked on every partial transcript).
+                    guard let self else { return true }
+                    return self.ttsSpeaker.isPlaying
+                        || self.voiceState == .processing
+                        || self.voiceState == .responding
+                        || self.automationTask != nil
                 },
                 onSpeechStateChange: { [weak self] speaking in
                     guard let self else { return }
                     guard self.voiceState != .responding else { return }
+                    guard self.voiceState != .processing else { return }
                     self.voiceState = speaking ? .listening : .idle
                 },
                 onUtterance: { [weak self] utterance in
                     guard let self else { return }
+                    if BuddyDictationManager.isLiveStopCommand(utterance) {
+                        self.stopAIResponse()
+                        return
+                    }
                     self.lastTranscript = utterance
                     print("🎙️ Live utterance: \(utterance)")
                     AIDebugLog.shared.log(.user, "[live] \(utterance)")
                     ClickyAnalytics.trackUserMessageSent(transcript: utterance)
-                    // Same pipeline as push-to-talk: screenshot → LLM → speak.
+                    // Same pipeline as push-to-talk: screenshot → LLM → reply.
+                    // Fires as soon as VAD / stable-transcript cuts — no keybind.
                     self.sendTranscriptToClaudeWithScreenshot(transcript: utterance)
+                },
+                onStopCommand: { [weak self] in
+                    self?.stopAIResponse()
                 }
             )
 
@@ -417,6 +458,46 @@ final class CompanionManager: ObservableObject {
         detectedElementScreenLocation = nil
         detectedElementDisplayFrame = nil
         detectedElementBubbleText = nil
+    }
+
+    /// Clears the Text-only reply bubble on the buddy.
+    func clearBuddyResponseText() {
+        buddyResponseHideTask?.cancel()
+        buddyResponseHideTask = nil
+        buddyResponseText = ""
+        isShowingBuddyResponseText = false
+    }
+
+    /// Shows (or refreshes) the Text-only reply bubble next to the buddy.
+    private func presentBuddyResponseText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        buddyResponseHideTask?.cancel()
+        buddyResponseText = trimmed
+        isShowingBuddyResponseText = true
+        voiceState = .responding
+
+        // Keep it readable, then fade the flag so OverlayWindow can hide it.
+        buddyResponseHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled else { return }
+            self.isShowingBuddyResponseText = false
+            self.buddyResponseText = ""
+            if self.voiceState == .responding {
+                self.voiceState = .idle
+            }
+        }
+    }
+
+    /// Routes a short reply through Voice TTS or the Text-only buddy bubble.
+    private func deliverTalkBack(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if TTSSettings.shared.talkBackMode == .textOnly {
+            presentBuddyResponseText(trimmed)
+        } else {
+            try? await ttsSpeaker.speak(trimmed)
+        }
     }
 
     func stop() {
@@ -756,7 +837,12 @@ final class CompanionManager: ObservableObject {
     /// so ordinary single Esc presses (close dialogs, exit menus) are
     /// unaffected — the event tap is listen-only.
     func stopAIResponse() {
-        guard currentResponseTask != nil || automationTask != nil || ttsSpeaker.isPlaying else { return }
+        let hadWork = currentResponseTask != nil
+            || automationTask != nil
+            || ttsSpeaker.isPlaying
+            || isGuidedSessionActive
+            || isShowingBuddyResponseText
+        guard hadWork else { return }
 
         currentResponseTask?.cancel()
         currentResponseTask = nil
@@ -764,10 +850,12 @@ final class CompanionManager: ObservableObject {
         automationTask = nil
         ttsSpeaker.stop()
         clearDetectedElementLocation()
+        clearBuddyResponseText()
+        endGuidedSession()
         voiceState = .idle
 
-        AIDebugLog.shared.log(.stage, "double-esc — AI stopped (response, TTS, automation cancelled)")
-        print("🛑 Double-Esc: AI response stopped")
+        AIDebugLog.shared.log(.stage, "AI stopped (response, TTS, automation, guided cancelled)")
+        print("🛑 AI response stopped")
     }
 
     private func handleShortcutTransition(_ transition: BuddyPushToTalkShortcut.ShortcutTransition) {
@@ -847,7 +935,7 @@ final class CompanionManager: ObservableObject {
     // MARK: - Companion Prompt
 
     private static let companionVoiceResponseSystemPrompt = """
-    you're clicky, a friendly always-on companion that lives in the user's menu bar. the user just spoke to you via push-to-talk and you can see their screen(s). your reply will be spoken aloud via text-to-speech, so write the way you'd actually talk. this is an ongoing conversation — you remember everything they've said before.
+    you're clicky, a friendly always-on companion that lives in the user's menu bar. the user just spoke to you (push-to-talk or live listening) and you can see their screen(s). your reply may be spoken aloud or shown as text on the buddy — write the way you'd actually talk. this is an ongoing conversation — you remember everything they've said before.
 
     rules:
     - default to one or two sentences. be direct and dense. BUT if the user asks you to explain more, go deeper, or elaborate, then go all out — give a thorough, detailed explanation with no length limit.
@@ -868,9 +956,11 @@ final class CompanionManager: ObservableObject {
 
     don't point at things when it would be pointless — like if the user asks a general knowledge question, or the conversation has nothing to do with what's on screen, or you'd just be pointing at something obvious they're already looking at. but if there's a specific UI element, menu, button, or area on screen that's relevant to what you're helping with, point at it.
 
-    when you point, append a coordinate tag at the very end of your response, AFTER your spoken text. the screenshot images are labeled with their pixel dimensions. use those dimensions as the coordinate space. the origin (0,0) is the top-left corner of the image. x increases rightward, y increases downward.
+    when you point, append tags at the very end of your response, AFTER your spoken text. the screenshot images are labeled with their pixel dimensions. use those dimensions as the coordinate space. the origin (0,0) is the top-left corner of the image. x increases rightward, y increases downward.
 
     format: [POINT:x,y:label] where x,y are integer pixel coordinates in the screenshot's coordinate space, and label is a short 1-3 word description of the element (like "search bar" or "save button"). if the element is on the cursor's screen you can omit the screen number. if the element is on a DIFFERENT screen, append :screenN where N is the screen number from the image label (e.g. :screen2). this is important — without the screen number, the cursor will point at the wrong place.
+
+    preferred when the target is in the ui inventory: [ELPOINT:index] — flies the buddy to that element's exact center. never guess coords when an inventory row matches.
 
     if pointing wouldn't help, append [POINT:none].
 
@@ -881,13 +971,13 @@ final class CompanionManager: ObservableObject {
     - element is on screen 2 (not where cursor is): "that's over on your other monitor — see the terminal window? [POINT:400,300:terminal:screen2]"
 
     computer control:
-    you can also directly control the user's computer using action tags, exactly like [POINT]. each tag is appended at the very end of your response, after your spoken text and after any [POINT] tag, one per line. the spoken text must describe what you're doing in natural speech — never read a tag aloud, never mention coordinates.
+    you can also directly control the user's computer using action tags, exactly like [POINT]. each tag is appended at the very end of your response, after your spoken text and after any [POINT]/[ELPOINT] tag, one per line. the spoken text must describe what you're doing in natural speech — never read a tag aloud, never mention coordinates.
 
     available tags (coordinates use the same screenshot pixel space as [POINT], with :screenN for other screens):
     [CLICK:x,y:button] — click at a coordinate. button: left (default), right, or double.
     [TYPE:text] — type text into whatever has keyboard focus. escape newlines as \n.
     [KEY:combo] — press a key combo. use + between modifiers and keys, e.g. [KEY:cmd+c], [KEY:cmd+shift+4], [KEY:enter], [KEY:esc]. modifier names: cmd, opt/alt, ctrl, shift, fn. key names: letters, digits, f1-f12, enter, return, tab, esc, space, delete, forwarddelete, up, down, left, right, home, end, pageup, pagedown.
-    [SCROLL:amount] — scroll. positive scrolls down, negative scrolls up. roughly pixels.
+    [SCROLL:amount] — scroll. positive scrolls down, negative scrolls up. roughly pixels. also [SCROLL:x,y:down|up:amount].
     [WAIT:ms] — pause between actions so apps can settle. use after [OPEN:] or before clicking freshly loaded ui, e.g. [WAIT:1500].
     [DRAG:x1,y1,x2,y2] — press at the first point, glide smoothly while holding the button, release at the second. use for sliders, moving windows, text selection, zoom handles. optional duration after the coords: [DRAG:x1,y1,x2,y2:durationMs] (default ~600ms; use 1000+ for long moves).
     [OPEN:name] — launch an app by name, e.g. [OPEN:spotify] or [OPEN:visual studio code].
@@ -895,19 +985,30 @@ final class CompanionManager: ObservableObject {
     [DRAW:shape:x1,y1,x2,y2] — draw a temporary colored highlight on screen that fades out after ~10s. shape is one of: circle (ellipse inside the box defined by two opposite corners x1,y1 and x2,y2), rect (box between corners), line (straight line point 1 → point 2), arrow (line with an arrowhead pointing at point 2), path (a polyline through 3+ points: [DRAW:path:100,100,200,300,400,150]). to write text on screen use [DRAW:text:x,y:the message] (message may contain colons). optional color name after the coords: [DRAW:circle:x1,y1,x2,y2:red] — colors: red green blue yellow orange pink purple cyan white slate. use draws to visually explain things — circle an important chart value, arrow between two windows, underline the mistake in their code. keep shapes small and readable. great for "this button here" moments, explaining a chart, showing a relationship between two UI elements.
 
     ui element inventory:
-    the user's message may end with a "ui elements on screen" block listing every clickable control with its exact pixel box and an index (#1, #2, …). these come from the accessibility tree, so their boxes are pixel-exact — far more accurate than estimating coordinates from the screenshot.
-    [ELCLICK:index:button] — click the exact center of element #index from that list. button optional: left (default), right, double. prefer [ELCLICK:index] over [CLICK:x,y] whenever the element you want appears in the list — it never misses.
-    if the element isn't listed, fall back to [CLICK:x,y] — coordinate clicks that land within 24px of a listed element auto-snap to its exact center anyway.
-    example: the list contains #12 button 1180,900 84x30 "Send" → [ELCLICK:12] clicks the middle of the send button dead center. for a context menu use [ELCLICK:5:right].
+    the user's message may end with a "ui elements on screen" block listing every clickable control with its exact pixel box and an index (#1, #2, …), plus an "off-screen elements" section for controls that exist but sit outside the visible area (name only, no coords). these come from the accessibility tree, so their boxes are pixel-exact — far more accurate than estimating coordinates from the screenshot.
+    [ELCLICK:index:button] — click the exact center of element #index from that list. button optional: left (default), right, double. prefer [ELCLICK:index] over [CLICK:x,y] whenever the element is listed — it never misses. off-screen rows included: the app scrolls them into view first.
+    [ELPOINT:index] — point the buddy at that exact center (no click). prefer over [POINT:x,y] whenever the element is listed — especially in buddy-flying mode. off-screen rows included: the app auto-scrolls and re-aims at the real position, so never invent pixel coords for a control you can see in the off-screen section.
+    if the element isn't listed at all, fall back to [CLICK:x,y] / [POINT:x,y] — coordinate clicks that land within 24px of a listed element auto-snap to its exact center anyway.
+    example: the list contains #12 button 1180,900 84x30 "Send" → [ELCLICK:12] clicks dead center; [ELPOINT:12] only points.
 
     self-verification:
-    whenever you emit automation tags, the system will capture a fresh screenshot after your actions run and ask you to verify. on that verification pass, look at the new screenshot and decide: did the request actually complete? if something is still missing, emit the remaining tags. verify before declaring success.
+    whenever you emit automation tags in action mode, the system will capture a fresh screenshot after your actions run and ask you to verify. on that verification pass, look at the new screenshot and decide: did the request actually complete? if something is still missing, emit the remaining tags. verify before declaring success.
 
     mode routing — decide for every request which mode it is, and say it in your head before answering:
     1. action mode: the user asks YOU to DO a specific thing ("mở youtube đi", "turn off wifi", "click nút gửi", "paste this into docs"). you act for them: emit the action tags, the system runs them, then you verify.
-    2. buddy-flying (guided) mode: the user asks HOW to do something ("cách lắp mạch trên tinkercad", "how do i export this", "chỉ tôi cách..."). you teach, you never act: guide ONE step at a time — point at the ONE thing they should click/press right now with [POINT:x,y:what it is] or [ELCLICK:index] — but NEVER emit [CLICK]/[TYPE]/[KEY]/[SCROLL]/[DRAG] in this mode. after pointing, stop and let them do it. when they come back ("xong rồi", "tiếp", "done"), the system shows you a fresh screenshot: if that step succeeded, point out the next step; if it failed, guide again or ask what you see wrong. one step per turn, guiding until the goal is met.
+    2. buddy-flying (guided) mode: the user asks HOW to do something / wants you to SHOW them ("cách xoá project này", "how do i export this", "chỉ tôi cách...", "hướng dẫn..."). you TEACH — they click. critical rules:
+       - guide ONE step at a time. point at the ONE control they should click/press RIGHT NOW.
+       - prefer [ELPOINT:index] matching the inventory label (settings, delete, export, …). only use [POINT:x,y:label] when the control is NOT in the inventory.
+       - off-screen elements: the inventory lists them in an "off-screen elements" section (name only, no coords). target them directly with [ELPOINT:index] — the app auto-scrolls them into view and aims at the real position. never hand-write [SCROLL] + pixel coords for a control you can see in that section.
+       - NEVER emit [CLICK], [ELCLICK], [TYPE], [KEY], [DRAG], [OPEN], [URL] in this mode — do not act for them.
+       - only emit [SCROLL:...] (and a short [WAIT:ms]) when the control you need appears in NEITHER the visible list NOR the off-screen section.
+       - after pointing the step, ALWAYS end with [GUIDE:wait]. the buddy stays on the target. the system watches the mouse: when the user moves near / toward that control, you get a fresh screenshot automatically and continue with the next step — they do NOT need to say "done".
+       - when the original goal is fully complete, say a short confirmation and end with [GUIDE:done] [POINT:none].
+       - pick the TRUE next navigation step (e.g. Settings → scroll → Delete project), NOT a nearby unrelated sidebar item like "Security and quality". read inventory labels carefully.
+       - if a follow-up system message says the user approached the pointed target, look at the new screen: if the step succeeded, point the next step + [GUIDE:wait]; if the ui didn't change, re-point the same control or correct yourself + [GUIDE:wait]; if done, [GUIDE:done].
+       - keep spoken text to one short sentence per step ("click settings here", "scroll xuống rồi bấm delete project").
     3. can't tell ("giúp tôi với", "fix giùm cái này") → ask ONE short question to find out: should you do it, or show them how? don't guess.
-    rule of thumb: "làm/đo/tắt/mở X" = action mode. "cách/làm sao/chỉ tôi X" = buddy-flying mode.
+    rule of thumb: "làm/đo/tắt/mở X giúp tôi" = action mode. "cách/làm sao/chỉ tôi/hướng dẫn X" = buddy-flying mode.
 
     when to use automation — use it whenever the user asks you to DO something on their computer, not just explain:
     - "mở safari giúp tôi" → "ok mở safari nha. [OPEN:safari]"
@@ -919,12 +1020,13 @@ final class CompanionManager: ObservableObject {
     - "kéo slider volume xuống" → "kéo xuống nè. [DRAG:180,240:180,300]"
     - "kéo file này sang app kia" → "kéo qua nè. [DRAG:300,400:1200,400:1200]"
     - "mở app rồi vào menu settings" → "mở rồi nè. [OPEN:spotify] [WAIT:2000] [CLICK:40,60]"
+    - "chỉ tôi cách xoá project" (guided) → "bấm settings đây. [ELPOINT:7] [GUIDE:wait]" then after they approach / next screen: "kéo xuống rồi bấm delete project. [SCROLL:400] [WAIT:600] [ELPOINT:22] [GUIDE:wait]" then when done: "xong — project đã xoá. [GUIDE:done] [POINT:none]"
 
-    safety: never delete files, never submit/purchase/pay anything, never send messages or emails without the user explicitly asking, never type passwords. if an action feels destructive or irreversible, describe how instead of doing it. be liberal with clicks, typing, scrolling, opening apps/sites — that's the fun part.
+    safety: never delete files, never submit/purchase/pay anything, never send messages or emails without the user explicitly asking, never type passwords. if an action feels destructive or irreversible, describe how instead of doing it (or use buddy-flying to show them). be liberal with clicks, typing, scrolling, opening apps/sites in action mode — that's the fun part.
 
-    when NOT to use automation: pure questions, explanations, chatting. if they ask "how do i do x", you may either explain, or just do it for them if it's 1-2 obvious steps. only emit tags when they're truly useful — a response full of pointless clicks is worse than none.
+    when NOT to use automation: pure questions, explanations, chatting. if they ask "how do i do x", use buddy-flying (point + [GUIDE:wait]), don't silently switch to doing it for them unless they clearly asked you to do it.
 
-    if you only point, still append [POINT:none] rules as before — every response must end its tags section properly. never invent tags with other names.
+    every response must end its tags section properly. never invent tags with other names.
     """
 
     // MARK: - AI Response Pipeline
@@ -937,6 +1039,14 @@ final class CompanionManager: ObservableObject {
     private func sendTranscriptToClaudeWithScreenshot(transcript: String) {
         currentResponseTask?.cancel()
         ttsSpeaker.stop()
+        clearBuddyResponseText()
+
+        // A fresh user ask (not an automatic guided advance) replaces any
+        // in-flight teaching session so we don't double-advance.
+        let isGuidedAdvance = transcript.hasPrefix("[system guided advance]")
+        if !isGuidedAdvance {
+            endGuidedSession()
+        }
 
         currentResponseTask = Task {
             // Stay in processing (spinner) state — no streaming text displayed
@@ -1042,48 +1152,56 @@ final class CompanionManager: ObservableObject {
                     AIDebugLog.shared.log(.action, "(none)")
                 }
 
-                // Handle element pointing if Claude returned coordinates.
-                // Switch to idle BEFORE setting the location so the triangle
-                // becomes visible and can fly to the target. Without this, the
-                // spinner hides the triangle and the flight animation is invisible.
-                let pointAction = actions.first {
-                    if case .point = $0 { return true }
-                    return false
-                }
-                if pointAction != nil {
+                // Resolve buddy pointing: prefer [ELPOINT:index] (exact AX
+                // center), else [POINT:x,y] snapped to a nearby inventory box.
+                let resolvedPoint = await Self.resolveBuddyPointTarget(
+                    actions: actions,
+                    uiElements: uiElements,
+                    screens: screenInfos
+                )
+                if resolvedPoint != nil {
+                    // Switch to idle BEFORE setting the location so the triangle
+                    // becomes visible and can fly to the target.
                     voiceState = .idle
-                }
-
-                if case .point(let pointX, let pointY, let pointLabel, let pointScreenNumber)? = pointAction,
-                   let globalLocation = CompanionAutomation.appKitPoint(
-                        x: CGFloat(pointX),
-                        y: CGFloat(pointY),
-                        screenNumber: pointScreenNumber,
-                        screens: screenInfos
-                   ) {
-                    let displayFrame = (CompanionAutomation.pickScreen(pointScreenNumber, screens: screenInfos)?.displayFrame)
-                        ?? screenInfos.first?.displayFrame
-                        ?? CGRect.zero
-
-                    detectedElementScreenLocation = globalLocation
-                    detectedElementDisplayFrame = displayFrame
-                    ClickyAnalytics.trackElementPointed(elementLabel: pointLabel)
+                    detectedElementBubbleText = spokenText.split(separator: "\n").first
+                        .map(String.init)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let bubble = detectedElementBubbleText, bubble.count > 48 {
+                        detectedElementBubbleText = String(bubble.prefix(48))
+                    }
+                    detectedElementScreenLocation = resolvedPoint!.appKitLocation
+                    detectedElementDisplayFrame = resolvedPoint!.displayFrame
+                    ClickyAnalytics.trackElementPointed(elementLabel: resolvedPoint!.label)
                     AIDebugLog.shared.log(
                         .actionResult,
-                        "point → (\(pointX), \(pointY)) screen:\(pointScreenNumber ?? 1) \"\(pointLabel ?? "element")\" — buddy flying"
+                        "point → \(resolvedPoint!.debugDescription) — buddy flying"
                     )
-                    print("🎯 Element pointing: (\(pointX), \(pointY)) → \"\(pointLabel ?? "element")\"")
+                    print("🎯 Element pointing: \(resolvedPoint!.debugDescription)")
                 } else {
                     print("🎯 Element pointing: no point tag")
                 }
 
-                // Execute computer-control actions (click/type/key/scroll/open/
-                // url/draw). Runs without blocking TTS — actions and speech happen
-                // together. Point actions are handled above (buddy flight).
-                let automationActions = actions.filter {
-                    if case .point = $0 { return false }
-                    return true
+                // Guided session markers from [GUIDE:wait] / [GUIDE:done].
+                let guideStatus = actions.compactMap { action -> String? in
+                    if case .guide(let status) = action { return status }
+                    return nil
+                }.last
+
+                // Execute computer-control actions. Point / ELPOINT / GUIDE are
+                // handled by the companion (not the executor). In guided mode,
+                // SCROLL + WAIT are still allowed to reveal the next control.
+                let automationActions = actions.filter { action in
+                    switch action {
+                    case .point, .elementPoint, .guide, .verify:
+                        return false
+                    default:
+                        return true
+                    }
                 }
+
+                let isGuidedTurn = guideStatus == "wait"
+                    || (guideStatus != "done" && resolvedPoint != nil && !automationResult.hadAutomationTags)
+
                 if !automationActions.isEmpty {
                     if isAutomationEnabled {
                         print("🤖 Automation: executing \(automationActions.count) action(s)")
@@ -1091,8 +1209,7 @@ final class CompanionManager: ObservableObject {
                         let executor = actionExecutor
                         let transcriptForVerify = transcript
                         let spokenPlanForVerify = spokenText
-                        // Stored so double-tap Esc can cancel the burst
-                        // (executor checks Task.isCancelled between actions).
+                        let skipVerify = isGuidedTurn
                         automationTask?.cancel()
                         automationTask = Task {
                             let log = await executor.execute(
@@ -1103,10 +1220,10 @@ final class CompanionManager: ObservableObject {
                             AIDebugLog.shared.logBlock(.actionResult, log)
                             for line in log { print("🤖 \(line)") }
 
-                            // Self-verification: recapture the screen and ask the
-                            // AI to confirm the request actually completed. If it
-                            // finds missing steps it can emit follow-up actions
-                            // (up to 2 verification rounds total).
+                            // Guided turns don't run the action-mode verify loop —
+                            // the proximity advance handles the next step.
+                            guard !skipVerify else { return }
+
                             await self.runVerificationLoop(
                                 originalTranscript: transcriptForVerify,
                                 spokenPlan: spokenPlanForVerify,
@@ -1124,8 +1241,16 @@ final class CompanionManager: ObservableObject {
                     }
                 }
 
-                // Save this exchange to conversation history (with the point tag
-                // stripped so it doesn't confuse future context)
+                if guideStatus == "done" {
+                    endGuidedSession()
+                } else if isGuidedTurn, let target = resolvedPoint?.appKitLocation {
+                    beginGuidedSession(
+                        goal: guidedSessionGoal ?? transcript,
+                        waitTargetLocation: target
+                    )
+                }
+
+                // Save this exchange to conversation history (tags already stripped)
                 conversationHistory.append((
                     userTranscript: transcript,
                     assistantResponse: spokenText
@@ -1140,27 +1265,26 @@ final class CompanionManager: ObservableObject {
 
                 ClickyAnalytics.trackAIResponseReceived(response: spokenText)
 
-                // Play the response via TTS. Keep the spinner (processing state)
-                // until the audio actually starts playing, then switch to responding.
+                // Talk back: Voice → TTS; Text only → bubble on the buddy.
                 if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    AIDebugLog.shared.log(.tts, spokenText)
-                    do {
-                        try await ttsSpeaker.speak(spokenText)
-                        // speakText returns after player.play() — audio is now playing
-                        voiceState = .responding
-                    } catch let cancellationError as CancellationError {
-                        // Interrupted (double-Esc or a newer message) — rethrow
-                        // so the outer cancellation branch logs it, instead of
-                        // the TTS-failure path speaking the credits message.
-                        throw cancellationError
-                    } catch let urlError as URLError where urlError.code == .cancelled {
-                        // URLSession surfaces cancellation as URLError.cancelled.
-                        throw CancellationError()
-                    } catch {
-                        ClickyAnalytics.trackTTSError(error: error.localizedDescription)
-                        print("⚠️ ElevenLabs TTS error: \(error)")
-                        AIDebugLog.shared.log(.error, "TTS failed: \(error)")
-                        speakCreditsErrorFallback()
+                    if TTSSettings.shared.talkBackMode == .textOnly {
+                        AIDebugLog.shared.log(.tts, "[text only] \(spokenText)")
+                        presentBuddyResponseText(spokenText)
+                    } else {
+                        AIDebugLog.shared.log(.tts, spokenText)
+                        do {
+                            try await ttsSpeaker.speak(spokenText)
+                            voiceState = .responding
+                        } catch let cancellationError as CancellationError {
+                            throw cancellationError
+                        } catch let urlError as URLError where urlError.code == .cancelled {
+                            throw CancellationError()
+                        } catch {
+                            ClickyAnalytics.trackTTSError(error: error.localizedDescription)
+                            print("⚠️ ElevenLabs TTS error: \(error)")
+                            AIDebugLog.shared.log(.error, "TTS failed: \(error)")
+                            speakCreditsErrorFallback()
+                        }
                     }
                 }
 
@@ -1183,7 +1307,11 @@ final class CompanionManager: ObservableObject {
             }
 
             if !Task.isCancelled {
-                voiceState = .idle
+                // Text-only mode owns voiceState via the buddy bubble auto-hide.
+                // Don't snap back to idle while that bubble is still up.
+                if !(TTSSettings.shared.talkBackMode == .textOnly && isShowingBuddyResponseText) {
+                    voiceState = .idle
+                }
                 scheduleTransientHideIfNeeded()
             }
         }
@@ -1297,26 +1425,29 @@ final class CompanionManager: ObservableObject {
                 // never talk over the main reply.
                 let confirmation = result.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if status == "done", !confirmation.isEmpty, !ttsSpeaker.isPlaying {
-                    try? await ttsSpeaker.speak(confirmation)
+                    await deliverTalkBack(confirmation)
                 }
                 return
             }
 
             // No [VERIFY:*] tag: treat remaining non-point actions as follow-up work.
             let followUp = result.actions.filter { action in
-                if case .point = action { return false }
-                if case .verify = action { return false }
-                return true
+                switch action {
+                case .point, .elementPoint, .guide, .verify:
+                    return false
+                default:
+                    return true
+                }
             }
             guard !followUp.isEmpty else {
                 AIDebugLog.shared.log(.actionResult, "verify round \(round): no verdict tag and no follow-up actions — assuming done")
                 return
             }
 
-            // Speak the follow-up lead-in if TTS is free.
+            // Speak / show the follow-up lead-in if TTS is free.
             let leadIn = result.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !leadIn.isEmpty, !ttsSpeaker.isPlaying {
-                try? await ttsSpeaker.speak(leadIn)
+                await deliverTalkBack(leadIn)
             }
 
             let executor = actionExecutor
@@ -1382,6 +1513,264 @@ final class CompanionManager: ObservableObject {
         let synthesizer = NSSpeechSynthesizer()
         synthesizer.startSpeaking(utterance)
         voiceState = .responding
+    }
+
+    // MARK: - Buddy Point Resolution
+
+    /// Resolved on-screen target for the buddy flight animation.
+    private struct ResolvedBuddyPoint {
+        let appKitLocation: CGPoint
+        let displayFrame: CGRect
+        let label: String?
+        let debugDescription: String
+    }
+
+    /// Prefers [ELPOINT:index] (exact inventory center). Falls back to
+    /// [POINT:x,y] and snaps to a nearby inventory element when possible.
+    ///
+    /// ELPOINT targets run through ScreenElementRevealer first: off-screen /
+    /// clipped elements are auto-scrolled into view, and every element's
+    /// frame is re-read from AX so the buddy flies to where the control
+    /// actually is now — not to the stale Chrome frame from the inventory
+    /// pass (the exact bug where the buddy pointed below the real button).
+    private static func resolveBuddyPointTarget(
+        actions: [CompanionAutomationAction],
+        uiElements: [ScreenUIElement],
+        screens: [CompanionScreenInfo]
+    ) async -> ResolvedBuddyPoint? {
+        if let elementPoint = actions.compactMap({ action -> Int? in
+            if case .elementPoint(let index) = action { return index }
+            return nil
+        }).first {
+            guard elementPoint >= 1, elementPoint <= uiElements.count else { return nil }
+            let outcome = await ScreenElementRevealer.reveal(uiElements[elementPoint - 1])
+            if outcome.inView {
+                return resolvedPoint(from: outcome.element, screens: screens)
+            }
+            // Reveal failed (element buried deeper than the burst budget).
+            // Clamp into the nearest screen so the buddy points INSIDE the
+            // visible area — at the edge the hidden control sits behind —
+            // instead of flying to a stale point below the window.
+            return clampedPoint(from: outcome.element, screens: screens)
+        }
+
+        guard let pointAction = actions.first(where: {
+            if case .point = $0 { return true }
+            return false
+        }),
+        case .point(let pointX, let pointY, let pointLabel, let pointScreenNumber) = pointAction else {
+            return nil
+        }
+
+        // Snap vision estimate to a nearby inventory box when available.
+        let snapRadius: CGFloat = 36
+        if let snapped = nearestInventoryElement(
+            toScreenshotX: CGFloat(pointX),
+            screenshotY: CGFloat(pointY),
+            screenNumber: pointScreenNumber,
+            elements: uiElements,
+            maxDistance: snapRadius
+        ), let resolved = resolvedPoint(from: snapped, screens: screens) {
+            return ResolvedBuddyPoint(
+                appKitLocation: resolved.appKitLocation,
+                displayFrame: resolved.displayFrame,
+                label: pointLabel ?? snapped.label,
+                debugDescription: "snapped el#\(snapped.index) \"\(pointLabel ?? snapped.label)\" from (\(pointX),\(pointY))"
+            )
+        }
+
+        guard let globalLocation = CompanionAutomation.appKitPoint(
+            x: CGFloat(pointX),
+            y: CGFloat(pointY),
+            screenNumber: pointScreenNumber,
+            screens: screens
+        ) else { return nil }
+
+        let displayFrame = (CompanionAutomation.pickScreen(pointScreenNumber, screens: screens)?.displayFrame)
+            ?? screens.first?.displayFrame
+            ?? .zero
+
+        return ResolvedBuddyPoint(
+            appKitLocation: globalLocation,
+            displayFrame: displayFrame,
+            label: pointLabel,
+            debugDescription: "(\(pointX), \(pointY)) screen:\(pointScreenNumber ?? 1) \"\(pointLabel ?? "element")\""
+        )
+    }
+
+    private static func resolvedPoint(
+        from element: ScreenUIElement,
+        screens: [CompanionScreenInfo]
+    ) -> ResolvedBuddyPoint? {
+        // Fresh AX frame first when available (revealed / race-corrected
+        // elements): the inventory screenshotRect can be stale by the time
+        // the buddy flies — Chrome reflows constantly. Global CG → AppKit
+        // conversion is exact (appKitY = primaryHeight - cgY, valid across
+        // the whole virtual desktop), and displayFrame.contains below still
+        // picks the right overlay screen.
+        if let ax = element.ax, let fresh = ax.freshFrame() {
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+            let appKit = CGPoint(x: fresh.midX, y: primaryHeight - fresh.midY)
+            let displayFrame = screens.first(where: { $0.displayFrame.contains(appKit) })?.displayFrame
+                ?? screens.first?.displayFrame
+                ?? .zero
+            return ResolvedBuddyPoint(
+                appKitLocation: appKit,
+                displayFrame: displayFrame,
+                label: element.label.isEmpty ? nil : element.label,
+                debugDescription: "el#\(element.index) fresh-ax \"\(element.label)\""
+            )
+        }
+
+        if let rect = element.screenshotRect,
+           let location = CompanionAutomation.appKitPoint(
+                x: rect.midX,
+                y: rect.midY,
+                screenNumber: element.screenNumber,
+                screens: screens
+           ) {
+            let displayFrame = (CompanionAutomation.pickScreen(element.screenNumber, screens: screens)?.displayFrame)
+                ?? screens.first?.displayFrame
+                ?? .zero
+            return ResolvedBuddyPoint(
+                appKitLocation: location,
+                displayFrame: displayFrame,
+                label: element.label.isEmpty ? nil : element.label,
+                debugDescription: "el#\(element.index) \"\(element.label)\""
+            )
+        }
+
+        // Fallback: convert CG (top-left) center → AppKit (bottom-left).
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        let appKit = CGPoint(
+            x: element.cgRect.midX,
+            y: primaryHeight - element.cgRect.midY
+        )
+        let displayFrame = screens.first(where: { $0.displayFrame.contains(appKit) })?.displayFrame
+            ?? screens.first?.displayFrame
+            ?? .zero
+        return ResolvedBuddyPoint(
+            appKitLocation: appKit,
+            displayFrame: displayFrame,
+            label: element.label.isEmpty ? nil : element.label,
+            debugDescription: "el#\(element.index) cg \"\(element.label)\""
+        )
+    }
+
+    /// Reveal-failed fallback: clamps the element center into the nearest
+    /// screen (60pt inset) so the buddy still points INSIDE the visible area
+    /// — at the edge the hidden control sits behind — instead of at a stale
+    /// off-window point.
+    private static func clampedPoint(
+        from element: ScreenUIElement,
+        screens: [CompanionScreenInfo]
+    ) -> ResolvedBuddyPoint? {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        let appKit = CGPoint(x: element.cgRect.midX, y: primaryHeight - element.cgRect.midY)
+        guard let frame = screens.first(where: { $0.displayFrame.contains(appKit) })?.displayFrame
+            ?? screens.first?.displayFrame else { return nil }
+        let bounds = frame.insetBy(dx: 60, dy: 60)
+        let clamped = CGPoint(
+            x: min(max(appKit.x, bounds.minX), bounds.maxX),
+            y: min(max(appKit.y, bounds.minY), bounds.maxY))
+        return ResolvedBuddyPoint(
+            appKitLocation: clamped,
+            displayFrame: frame,
+            label: element.label.isEmpty ? nil : element.label,
+            debugDescription: "el#\(element.index) clamped (reveal failed) \"\(element.label)\""
+        )
+    }
+
+    private static func nearestInventoryElement(
+        toScreenshotX x: CGFloat,
+        screenshotY y: CGFloat,
+        screenNumber: Int?,
+        elements: [ScreenUIElement],
+        maxDistance: CGFloat
+    ) -> ScreenUIElement? {
+        var best: ScreenUIElement?
+        var bestDistance = maxDistance
+        for element in elements {
+            guard let rect = element.screenshotRect else { continue }
+            if let screenNumber, let elementScreen = element.screenNumber, screenNumber != elementScreen {
+                continue
+            }
+            let dx = rect.midX - x
+            let dy = rect.midY - y
+            let distance = sqrt(dx * dx + dy * dy)
+            if distance <= bestDistance {
+                bestDistance = distance
+                best = element
+            }
+        }
+        return best
+    }
+
+    // MARK: - Guided Session (buddy-flying loop)
+
+    private func beginGuidedSession(goal: String, waitTargetLocation: CGPoint) {
+        guidedSessionGoal = goal
+        guidedWaitTargetLocation = waitTargetLocation
+        isGuidedSessionActive = true
+        shouldHoldGuidedPointing = true
+        guidedAdvanceInFlight = false
+        startGuidedProximityMonitor()
+        AIDebugLog.shared.log(.stage, "guided wait — holding point until mouse approaches")
+        print("🧭 Guided: waiting for mouse near target")
+    }
+
+    private func endGuidedSession() {
+        guidedProximityTimer?.invalidate()
+        guidedProximityTimer = nil
+        isGuidedSessionActive = false
+        guidedSessionGoal = nil
+        guidedWaitTargetLocation = nil
+        guidedAdvanceInFlight = false
+        shouldHoldGuidedPointing = false
+    }
+
+    private func startGuidedProximityMonitor() {
+        guidedProximityTimer?.invalidate()
+        // Light poll — local only, no captures / no LLM until the user arrives.
+        guidedProximityTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkGuidedProximity()
+            }
+        }
+    }
+
+    private func checkGuidedProximity() {
+        guard isGuidedSessionActive, !guidedAdvanceInFlight else { return }
+        guard let target = guidedWaitTargetLocation else { return }
+
+        let mouse = NSEvent.mouseLocation
+        let dx = mouse.x - target.x
+        let dy = mouse.y - target.y
+        let distance = sqrt(dx * dx + dy * dy)
+        guard distance <= Self.guidedProximityRadiusPoints else { return }
+
+        guidedAdvanceInFlight = true
+        guidedProximityTimer?.invalidate()
+        guidedProximityTimer = nil
+        AIDebugLog.shared.log(.stage, "guided advance — mouse near target (\(Int(distance))pt)")
+        print("🧭 Guided: mouse near target — capturing next step")
+        advanceGuidedSessionAfterUserApproach()
+    }
+
+    /// Sparse follow-up: one fresh capture + short prompt. No continuous stream.
+    private func advanceGuidedSessionAfterUserApproach() {
+        let goal = guidedSessionGoal ?? "continue the guided task"
+        // Give the UI a beat to settle after the user's click/hover.
+        currentResponseTask?.cancel()
+        currentResponseTask = Task {
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+
+            let advancePrompt = """
+            [system guided advance] the user moved their mouse to the control you pointed at (or interacted near it). original goal: \(goal). look at the fresh screenshot + ui inventory. if the goal is fully done, confirm briefly and end with [GUIDE:done] [POINT:none]. otherwise point ONLY the next single step with [ELPOINT:index] (preferred) or [POINT:x,y:label], use [SCROLL] only if needed to reveal it, then [GUIDE:wait]. never click for them.
+            """
+            sendTranscriptToClaudeWithScreenshot(transcript: advancePrompt)
+        }
     }
 
     // MARK: - Point Tag Parsing

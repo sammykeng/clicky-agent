@@ -367,7 +367,7 @@ class ClaudeAPI {
             conversationHistory: conversationHistory,
             images: images,
             userPrompt: userPrompt,
-            maxTokens: 1024,
+            maxTokens: 4096,
             stream: true
         )
 

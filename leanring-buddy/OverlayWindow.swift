@@ -258,6 +258,29 @@ struct BlueCursorView: View {
                     }
             }
 
+            // Text-only talk-back reply — shown next to the buddy instead of TTS.
+            if isCursorOnThisScreen
+                && companionManager.isShowingBuddyResponseText
+                && !companionManager.buddyResponseText.isEmpty
+                && buddyNavigationMode != .pointingAtTarget {
+                Text(companionManager.buddyResponseText)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundColor(.white)
+                    .lineSpacing(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: 280, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(DS.Colors.overlayCursorBlue.opacity(0.95))
+                            .shadow(color: DS.Colors.overlayCursorBlue.opacity(0.45), radius: 10, x: 0, y: 0)
+                    )
+                    .position(x: cursorPosition.x + 18 + 140, y: cursorPosition.y + 28)
+                    .animation(.spring(response: 0.2, dampingFraction: 0.6, blendDuration: 0), value: cursorPosition)
+                    .animation(.easeOut(duration: 0.2), value: companionManager.isShowingBuddyResponseText)
+            }
+
             // Navigation pointer bubble — shown when buddy arrives at a detected element.
             // Pops in with a scale-bounce (0.5x → 1.0x spring) and a bright initial
             // glow that settles, creating a "materializing" effect.
@@ -383,6 +406,16 @@ struct BlueCursorView: View {
             }
 
             startNavigatingToElement(screenLocation: screenLocation)
+        }
+        .onChange(of: companionManager.shouldHoldGuidedPointing) { isHolding in
+            // Guided session ended while still pointing — fly home.
+            guard !isHolding, buddyNavigationMode == .pointingAtTarget else { return }
+            navigationBubbleOpacity = 0.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                guard self.buddyNavigationMode == .pointingAtTarget else { return }
+                guard !self.companionManager.shouldHoldGuidedPointing else { return }
+                self.startFlyingBackToCursor()
+            }
         }
     }
 
@@ -588,12 +621,19 @@ struct BlueCursorView: View {
             ?? "right here!"
 
         streamNavigationBubbleCharacter(phrase: pointerPhrase, characterIndex: 0) {
-            // All characters streamed — hold for 3 seconds, then fly back
+            // Guided teaching: stay on the target until the user approaches
+            // (CompanionManager clears shouldHoldGuidedPointing / starts next step).
+            if self.companionManager.shouldHoldGuidedPointing {
+                return
+            }
+            // Casual one-shot point — hold briefly, then fly back.
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                 guard self.buddyNavigationMode == .pointingAtTarget else { return }
+                if self.companionManager.shouldHoldGuidedPointing { return }
                 self.navigationBubbleOpacity = 0.0
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     guard self.buddyNavigationMode == .pointingAtTarget else { return }
+                    if self.companionManager.shouldHoldGuidedPointing { return }
                     self.startFlyingBackToCursor()
                 }
             }

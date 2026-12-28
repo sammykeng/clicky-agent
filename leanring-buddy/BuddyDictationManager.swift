@@ -538,7 +538,14 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             keyterms: buildTranscriptionKeyterms(),
             onTranscriptUpdate: { [weak self] transcriptText in
                 Task { @MainActor in
-                    self?.latestRecognizedText = transcriptText
+                    guard let self else { return }
+                    self.latestRecognizedText = transcriptText
+
+                    // Live mode: abort phrases fire instantly — even while TTS
+                    // is playing — so "dừng / stop" always wins.
+                    if self.isLiveStreamActive {
+                        self.handleLivePartialTranscript(transcriptText)
+                    }
                 }
             },
             onFinalTranscriptReady: { [weak self] transcriptText in
@@ -550,6 +557,14 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                     // this flush — hand it to the pipeline (which restarts the
                     // session). Must run before the push-to-talk branch below.
                     if self.liveIsFinalizingUtterance {
+                        if Self.isLiveStopCommand(transcriptText) {
+                            self.liveIsFinalizingUtterance = false
+                            self.liveFinalizeTimeoutWorkItem?.cancel()
+                            self.liveFinalizeTimeoutWorkItem = nil
+                            self.handleLiveStopCommandDetected()
+                            self.restartLiveSession()
+                            return
+                        }
                         self.deliverLiveUtterance(finalTranscriptText: transcriptText)
                         return
                     }
@@ -792,19 +807,33 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     @Published private(set) var isLiveSpeaking = false
 
     /// Live VAD tuning. Speech = a sample above the threshold; an utterance
-    /// is cut after ~0.9s of continuous silence (or 20s hard cap so rambling
-    /// can't queue forever). Suppression (TTS playing) pauses the whole VAD
-    /// so the buddy never transcribes its own voice.
+    /// is cut after a short pause (Skydive-like: act as soon as the user
+    /// finishes a command), or when the partial transcript looks complete
+    /// and stays stable. Hard cap keeps rambling from queueing forever.
+    /// Suppression (TTS playing) pauses command delivery so the buddy never
+    /// re-queues its own voice — but stop phrases are still honored from
+    /// partial transcripts during suppression.
     private static let liveSpeechThresholdLevel: CGFloat = 0.05
-    private static let liveSilenceCutSeconds: TimeInterval = 0.9
+    private static let liveSilenceCutSeconds: TimeInterval = 0.45
     private static let liveMaxUtteranceSeconds: TimeInterval = 20
+    /// If the partial transcript stops changing for this long and looks like
+    /// a finished command, cut without waiting for a full silence window.
+    private static let liveStableTranscriptCutSeconds: TimeInterval = 0.35
     /// Upper bound for waiting on a batch provider's final transcript after a
     /// VAD cut (see cutLiveUtterance). Keeps dead air bounded if the STT
     /// server stalls — listening restarts and the next utterance still works.
     private static let liveFinalizeTimeoutSeconds: TimeInterval = 6
 
+    /// Phrases that immediately abort whatever the AI is doing (live mode).
+    private static let liveStopPhrases: [String] = [
+        "stop", "dừng", "dừng lại", "dung lai", "thôi", "thoi",
+        "đừng", "dung", "hủy", "huy", "cancel", "halt", "enough",
+        "ngừng", "ngung", "im đi", "im di", "cút", "cut",
+    ]
+
     private var liveOnUtterance: ((String) -> Void)?
     private var liveOnSpeechStateChange: ((Bool) -> Void)?
+    private var liveOnStopCommand: (() -> Void)?
     private var liveIsSuppressed: (() -> Bool)?
     private var liveSpeechInProgress = false
     private var liveSpeechStartedAt: Date?
@@ -815,16 +844,20 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     /// against restarting the session while the flush is in flight.
     private var liveIsFinalizingUtterance = false
     private var liveFinalizeTimeoutWorkItem: DispatchWorkItem?
+    private var liveLastPartialTranscript = ""
+    private var livePartialLastChangedAt: Date?
 
     /// Starts continuous listening. Callbacks:
     /// - isSuppressed: polled per audio sample — true while TTS is playing so
-    ///   the buddy doesn't transcribe itself.
+    ///   the buddy doesn't transcribe itself into a new command.
     /// - onSpeechStateChange: speech detection toggled (drives listening UI).
-    /// - onUtterance: a complete utterance was cut (silence after speech).
+    /// - onUtterance: a complete utterance was cut (silence / stable transcript).
+    /// - onStopCommand: user said stop / dừng — abort AI immediately.
     func startLiveStream(
         isSuppressed: @escaping () -> Bool,
         onSpeechStateChange: @escaping (Bool) -> Void,
-        onUtterance: @escaping (String) -> Void
+        onUtterance: @escaping (String) -> Void,
+        onStopCommand: @escaping () -> Void = {}
     ) async {
         guard !isLiveStreamActive else { return }
 
@@ -837,11 +870,14 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         liveIsSuppressed = isSuppressed
         liveOnSpeechStateChange = onSpeechStateChange
         liveOnUtterance = onUtterance
+        liveOnStopCommand = onStopCommand
         liveSpeechInProgress = false
         liveSpeechStartedAt = nil
         liveSilenceStartedAt = nil
         liveWasSuppressed = false
         liveIsFinalizingUtterance = false
+        liveLastPartialTranscript = ""
+        livePartialLastChangedAt = nil
         liveFinalizeTimeoutWorkItem?.cancel()
         liveFinalizeTimeoutWorkItem = nil
         isLiveStreamActive = true
@@ -856,12 +892,15 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         setLiveSpeaking(false)
         liveOnUtterance = nil
         liveOnSpeechStateChange = nil
+        liveOnStopCommand = nil
         liveIsSuppressed = nil
         liveSpeechInProgress = false
         liveSpeechStartedAt = nil
         liveSilenceStartedAt = nil
         liveWasSuppressed = false
         liveIsFinalizingUtterance = false
+        liveLastPartialTranscript = ""
+        livePartialLastChangedAt = nil
         liveFinalizeTimeoutWorkItem?.cancel()
         liveFinalizeTimeoutWorkItem = nil
 
@@ -870,6 +909,40 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         activeTranscriptionSession?.cancel()
         activeTranscriptionSession = nil
         print("🎙️ Live stream: stopped")
+    }
+
+    /// True when the transcript is primarily an abort command (short utterances
+    /// only — avoids killing a long ask that happens to contain "stop/dừng").
+    static func isLiveStopCommand(_ rawText: String) -> Bool {
+        let normalized = rawText
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+
+        let tokens = normalized
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        // "dừng lại", "hey stop", "thôi đi" — keep this tight so TTS echo
+        // or a longer sentence doesn't false-trigger.
+        guard !tokens.isEmpty, tokens.count <= 4 else { return false }
+
+        let compact = tokens.joined(separator: " ")
+        for phrase in liveStopPhrases {
+            let phraseNormalized = phrase
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .lowercased()
+            if compact == phraseNormalized { return true }
+            if compact.hasSuffix(phraseNormalized) {
+                let prefix = compact.dropLast(phraseNormalized.count)
+                    .trimmingCharacters(in: .whitespaces)
+                // Allow a short vocative ("ơi dừng", "hey stop") only.
+                if prefix.isEmpty || prefix.split(separator: " ").count <= 1 {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func openLiveSession() async {
@@ -893,6 +966,51 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     /// Restarting the session BEFORE the flush would cancel the in-flight
     /// upload and drop the utterance — the bug behind "live listens, then
     /// goes idle, never acts".
+    /// Inspects every partial live transcript for stop phrases. Stable-command
+    /// early cuts are driven from the VAD tick (maybeCutOnStableLiveTranscript).
+    private func handleLivePartialTranscript(_ transcriptText: String) {
+        let trimmed = transcriptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if Self.isLiveStopCommand(trimmed) {
+            handleLiveStopCommandDetected()
+            // Clear the partial so we don't also deliver it as an utterance.
+            latestRecognizedText = ""
+            liveLastPartialTranscript = ""
+            livePartialLastChangedAt = nil
+            liveSpeechInProgress = false
+            liveSpeechStartedAt = nil
+            liveSilenceStartedAt = nil
+            setLiveSpeaking(false)
+            restartLiveSession()
+            return
+        }
+
+        // Keep the stable-cut tracker in sync as STT revises the partial.
+        if trimmed != liveLastPartialTranscript {
+            liveLastPartialTranscript = trimmed
+            livePartialLastChangedAt = Date()
+        }
+    }
+
+    private func handleLiveStopCommandDetected() {
+        print("🛑 Live stream: stop command heard — aborting AI")
+        liveOnStopCommand?()
+    }
+
+    /// Heuristic: short imperative / how-to utterances that are ready to run
+    /// without waiting out the full silence window.
+    private static func looksLikeFinishedLiveCommand(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6 else { return false }
+        if trimmed.hasSuffix(".") || trimmed.hasSuffix("!") || trimmed.hasSuffix("?") {
+            return true
+        }
+        let words = trimmed.split(whereSeparator: { $0.isWhitespace }).count
+        // Enough content that a pause is likely the end of the ask.
+        return words >= 3
+    }
+
     private func cutLiveUtterance() {
         // A batch provider's final transcript is still in flight — speech
         // during this window belongs to the NEXT utterance, don't cut again.
@@ -901,9 +1019,19 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         liveSpeechInProgress = false
         liveSpeechStartedAt = nil
         liveSilenceStartedAt = nil
+        liveLastPartialTranscript = ""
+        livePartialLastChangedAt = nil
         setLiveSpeaking(false)
 
         let interimText = latestRecognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Stop phrases must never reach the LLM as a normal request.
+        if Self.isLiveStopCommand(interimText) {
+            handleLiveStopCommandDetected()
+            restartLiveSession()
+            return
+        }
+
         guard interimText.isEmpty else {
             let utterance = interimText
             let callback = liveOnUtterance
@@ -1018,6 +1146,10 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                       now.timeIntervalSince(startedAt) >= Self.liveMaxUtteranceSeconds {
                 // Hard cap — cut regardless of ongoing speech.
                 cutLiveUtterance()
+            } else {
+                // While speech is ongoing, also honor a stable finished command
+                // (partial STT stopped updating) so we act before a long pause.
+                maybeCutOnStableLiveTranscript(now: now)
             }
         } else if liveSpeechInProgress {
             if liveSilenceStartedAt == nil {
@@ -1026,8 +1158,31 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                       now.timeIntervalSince(silenceStartedAt) >= Self.liveSilenceCutSeconds {
                 // Speech followed by a real pause — that's an utterance.
                 cutLiveUtterance()
+            } else {
+                maybeCutOnStableLiveTranscript(now: now)
             }
         }
+    }
+
+    /// Cuts when the partial transcript hasn't changed for the stable window
+    /// and looks like a finished ask — checked from the VAD tick so we don't
+    /// depend on STT re-emitting the same string.
+    private func maybeCutOnStableLiveTranscript(now: Date) {
+        guard !liveIsFinalizingUtterance else { return }
+        let trimmed = latestRecognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if liveLastPartialTranscript != trimmed {
+            liveLastPartialTranscript = trimmed
+            livePartialLastChangedAt = now
+            return
+        }
+        guard let changedAt = livePartialLastChangedAt,
+              now.timeIntervalSince(changedAt) >= Self.liveStableTranscriptCutSeconds,
+              Self.looksLikeFinishedLiveCommand(trimmed) else {
+            return
+        }
+        print("🎙️ Live stream: early cut on stable command — \"\(trimmed)\"")
+        cutLiveUtterance()
     }
 
     private func requestMicrophoneAndSpeechPermissionsIfNeeded() async -> Bool {

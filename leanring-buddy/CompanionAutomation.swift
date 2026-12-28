@@ -15,6 +15,10 @@
 //    [ELCLICK:index[:left|right|double]]  — click the exact center of ui
 //      element #index from the accessibility inventory appended to the
 //      user message (pixel-exact; preferred over coordinate clicks).
+//    [ELPOINT:index] — fly the buddy to the exact center of ui element
+//      #index (guided mode; no click). Prefer over [POINT:x,y] whenever
+//      the target is listed in the inventory.
+//    [GUIDE:wait] | [GUIDE:done] — buddy-flying session control.
 //    [TYPE:text]
 //    [KEY:cmd+shift+t]
 //    [SCROLL:x,y:down|up|left|right:amount][:screenN]
@@ -182,12 +186,17 @@ enum CompanionClickKind: String {
 
 enum CompanionAutomationAction {
     case point(x: Int, y: Int, label: String?, screenNumber: Int?)
+    /// Fly the buddy to the exact center of inventory element #index (no click).
+    case elementPoint(index: Int)
     case move(x: Int, y: Int, screenNumber: Int?)
     case click(x: Int, y: Int, kind: CompanionClickKind, screenNumber: Int?)
     case elementClick(index: Int, kind: CompanionClickKind)
     /// Verification verdict from the after-action self-check. Executor treats
     /// it as a no-op; the verification loop in CompanionManager consumes it.
     case verify(status: String)
+    /// Buddy-flying session markers. `wait` = hold point until the user
+    /// approaches; `done` = guided goal finished.
+    case guide(status: String)
     case typeText(String)
     case keyCombo(String)
     case scroll(x: Int, y: Int, direction: String, amount: Int, screenNumber: Int?)
@@ -222,7 +231,20 @@ struct CompanionAutomationParseResult {
 }
 
 enum CompanionAutomation {
-    static let supportedVerbs: Set<String> = ["POINT", "MOVE", "CLICK", "ELCLICK", "SCROLL", "TYPE", "KEY", "OPEN", "URL", "DRAW", "WAIT", "DRAG", "VERIFY"]
+    static let supportedVerbs: Set<String> = [
+        "POINT", "ELPOINT", "MOVE", "CLICK", "ELCLICK", "SCROLL", "TYPE", "KEY",
+        "OPEN", "URL", "DRAW", "WAIT", "DRAG", "VERIFY", "GUIDE",
+    ]
+
+    /// Tags that never count as "the AI is controlling the computer".
+    private static func isNonControllingAction(_ action: CompanionAutomationAction) -> Bool {
+        switch action {
+        case .point, .elementPoint, .guide, .verify, .draw, .wait:
+            return true
+        default:
+            return false
+        }
+    }
 
     static func parse(from responseText: String) -> CompanionAutomationParseResult {
         var actions: [CompanionAutomationAction] = []
@@ -263,7 +285,7 @@ enum CompanionAutomation {
 
             let payload = String(spoken[colon.upperBound..<closeIndex])
             if let action = parseAction(verb: verb, payload: payload) {
-                if case .point = action {} else { hadAutomation = true }
+                if !isNonControllingAction(action) { hadAutomation = true }
                 actions.append(action)
             }
             tagRanges.append(open.lowerBound..<spoken.index(after: closeIndex))
@@ -291,6 +313,8 @@ enum CompanionAutomation {
         switch verb {
         case "POINT":
             return parsePoint(payload)
+        case "ELPOINT":
+            return parseElementPoint(payload)
         case "MOVE":
             return parseMove(payload)
         case "CLICK":
@@ -299,6 +323,8 @@ enum CompanionAutomation {
             return parseElementClick(payload)
         case "VERIFY":
             return parseVerify(payload)
+        case "GUIDE":
+            return parseGuide(payload)
         case "TYPE":
             // Payload was trimmed — keep interior whitespace (including newlines).
             return .typeText(rawPayload.trimmingCharacters(in: .whitespaces))
@@ -390,6 +416,15 @@ enum CompanionAutomation {
         return .elementClick(index: index, kind: kind)
     }
 
+    /// "index" — fly the buddy to the exact center of inventory element #index.
+    private static func parseElementPoint(_ payload: String) -> CompanionAutomationAction? {
+        let token = payload
+            .components(separatedBy: ":").first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        guard let index = Int(token), index >= 1, index <= 9_999 else { return nil }
+        return .elementPoint(index: index)
+    }
+
     /// "done" | "manual" | "done:some reason" — the after-action verdict tag.
     private static func parseVerify(_ payload: String) -> CompanionAutomationAction? {
         let status = payload
@@ -398,6 +433,16 @@ enum CompanionAutomation {
             .lowercased() ?? ""
         guard !status.isEmpty, status.count <= 32 else { return nil }
         return .verify(status: status)
+    }
+
+    /// "wait" | "done" — buddy-flying session control.
+    private static func parseGuide(_ payload: String) -> CompanionAutomationAction? {
+        let status = payload
+            .components(separatedBy: ":").first?
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased() ?? ""
+        guard status == "wait" || status == "done" else { return nil }
+        return .guide(status: status)
     }
 
     /// "x,y:down:5" | "x,y:up:3:screen2" | short form "-120" | "5" | "up"
@@ -489,6 +534,8 @@ enum CompanionAutomation {
         switch action {
         case .point(let x, let y, let label, let screenNumber):
             return "point(\(x),\(y) screen:\(screenNumber ?? 1)) \(label ?? "")"
+        case .elementPoint(let index):
+            return "elpoint(#\(index))"
         case .move(let x, let y, let screenNumber):
             return "move(\(x),\(y) screen:\(screenNumber ?? 1))"
         case .click(let x, let y, let kind, let screenNumber):
@@ -497,6 +544,8 @@ enum CompanionAutomation {
             return "elclick(#\(index) \(kind.rawValue))"
         case .verify(let status):
             return "verify(\(status))"
+        case .guide(let status):
+            return "guide(\(status))"
         case .typeText(let text):
             return "type(\"\(text.prefix(40))\")"
         case .keyCombo(let combo):

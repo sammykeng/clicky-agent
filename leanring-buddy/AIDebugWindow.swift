@@ -149,6 +149,8 @@ struct AIDebugWindowView: View {
 
             elementBoxesButton
 
+            buildInfoButton
+
             copyButton
 
             clearButton
@@ -182,6 +184,36 @@ struct AIDebugWindowView: View {
         }
         .buttonStyle(.plain)
         .pointerCursor()
+    }
+
+    /// Prints the exact build timestamp of the RUNNING binary into the log —
+    /// instant proof of which build the user is actually on after a patch.
+    private var buildInfoButton: some View {
+        toggleButton(title: "build info", systemImage: "hammer") {
+            logBuildInfo()
+        }
+    }
+
+    private func logBuildInfo() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss dd/MM/yyyy"
+
+        // The executable's mtime == when the binary was linked. If this
+        // matches the time the last build ran, the user is on the fresh build.
+        var line = "latest update (build time): n/a"
+        if let url = Bundle.main.executableURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let built = attrs[.modificationDate] as? Date {
+            line = "latest update (build time): \(formatter.string(from: built))"
+        }
+
+        // Process start time from kernel uptime — proves the running app was
+        // launched after (or at) the build time, not an old stale instance.
+        let started = Date().addingTimeInterval(-ProcessInfo.processInfo.systemUptime)
+        line += " · app started: \(formatter.string(from: started))"
+        line += " · now: \(formatter.string(from: Date()))"
+
+        AIDebugLog.shared.log(.stage, line)
     }
 
     private func toggleButton(

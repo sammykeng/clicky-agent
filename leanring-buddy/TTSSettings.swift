@@ -25,6 +25,25 @@ import Combine
 import Foundation
 import Security
 
+// MARK: - Talk back mode
+
+/// How Clicky returns answers to the user.
+/// - `textOnly`: show the reply as a bubble on the buddy cursor (no TTS).
+/// - `voice`: speak the reply through the configured TTS engine (current UI).
+enum TalkBackMode: String, CaseIterable, Codable, Identifiable {
+    case textOnly
+    case voice
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .textOnly: return "Text only"
+        case .voice: return "Voice"
+        }
+    }
+}
+
 // MARK: - Engine kinds
 
 /// The TTS engines the voice pipeline can speak through.
@@ -159,6 +178,7 @@ final class TTSSettings: ObservableObject {
 
     private enum Keys {
         static let enabled = "tts.enabled"
+        static let talkBackMode = "tts.talkBackMode"
         static let activeEngine = "tts.activeEngine"
         static let speed = "tts.speed"
         static let language = "tts.language"
@@ -173,7 +193,12 @@ final class TTSSettings: ObservableObject {
 
     // MARK: State
 
-    @Published private(set) var isEnabled: Bool
+    /// Text only vs Voice. Voice keeps the existing TTS settings UI; Text only
+    /// shows replies on the buddy cursor instead of speaking them.
+    @Published private(set) var talkBackMode: TalkBackMode
+    /// Back-compat for callers that still check the old Talk back switch.
+    /// True only when talk-back is Voice (TTS will actually speak).
+    var isEnabled: Bool { talkBackMode == .voice }
     @Published private(set) var activeEngine: TTSEngineKind
     @Published private(set) var speed: TTSSpeed
     @Published private(set) var language: TTSLanguage
@@ -195,7 +220,19 @@ final class TTSSettings: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
-        isEnabled = defaults.object(forKey: Keys.enabled) as? Bool ?? true
+        // Migrate the old boolean Talk back switch into Text only | Voice.
+        if let rawMode = defaults.string(forKey: Keys.talkBackMode),
+           let mode = TalkBackMode(rawValue: rawMode) {
+            talkBackMode = mode
+        } else if let legacyEnabled = defaults.object(forKey: Keys.enabled) as? Bool {
+            // Local value only: `self.talkBackMode` is not yet usable while
+            // other stored properties are still uninitialized in this init.
+            let migrated: TalkBackMode = legacyEnabled ? .voice : .textOnly
+            talkBackMode = migrated
+            defaults.set(migrated.rawValue, forKey: Keys.talkBackMode)
+        } else {
+            talkBackMode = .voice
+        }
 
         let rawEngine = defaults.string(forKey: Keys.activeEngine) ?? TTSEngineKind.elevenLabs.rawValue
         activeEngine = TTSEngineKind(rawValue: rawEngine) ?? .elevenLabs
@@ -231,9 +268,16 @@ final class TTSSettings: ObservableObject {
 
     // MARK: Setters
 
+    func setTalkBackMode(_ mode: TalkBackMode) {
+        talkBackMode = mode
+        defaults.set(mode.rawValue, forKey: Keys.talkBackMode)
+        // Keep the legacy key in sync so older builds / debug dumps stay coherent.
+        defaults.set(mode == .voice, forKey: Keys.enabled)
+    }
+
+    /// Back-compat setter used by older call sites.
     func setIsEnabled(_ value: Bool) {
-        isEnabled = value
-        defaults.set(value, forKey: Keys.enabled)
+        setTalkBackMode(value ? .voice : .textOnly)
     }
 
     func setActiveEngine(_ kind: TTSEngineKind) {
